@@ -1,0 +1,25 @@
+{
+  "default": {
+    "mode": "window",
+    "window_ms": 220,
+    "max_age_ms": 720,
+    "batch_records": 64,
+    "batch_bytes": 32768,
+    "ack_ms": 1500,
+    "max_retries": 2
+  },
+  "rules": [
+    {
+      "prefix": "bulk.",
+      "profile": {
+        "mode": "window",
+        "window_ms": 220,
+        "max_age_ms": 720,
+        "batch_records": 8,
+        "batch_bytes": 32768,
+        "ack_ms": 1500,
+        "max_retries": 2
+      }
+    }
+  ]
+}
