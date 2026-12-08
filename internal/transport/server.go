@@ -130,7 +130,10 @@ func (s *Server) Inspect(ctx context.Context, id uint64, detail bool) (RuntimeVi
 	if state == nil {
 		return RuntimeView{}, ErrSessionMissing
 	}
-	request := inspection{detail: detail, result: make(chan RuntimeView, 1), canceled: ctx.Done()}
+	request := inspection{
+		detail: detail, result: make(chan RuntimeView, 1),
+		failed: make(chan error, 1), canceled: ctx.Done(),
+	}
 	select {
 	case <-ctx.Done():
 		return RuntimeView{}, ErrSessionBusy
@@ -143,6 +146,8 @@ func (s *Server) Inspect(ctx context.Context, id uint64, detail bool) (RuntimeVi
 		return RuntimeView{}, ErrSessionBusy
 	case <-state.done:
 		return RuntimeView{}, ErrSessionMissing
+	case err := <-request.failed:
+		return RuntimeView{}, err
 	case view := <-request.result:
 		return view, nil
 	}

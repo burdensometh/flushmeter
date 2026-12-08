@@ -21,6 +21,7 @@ type input struct {
 type inspection struct {
 	detail   bool
 	result   chan RuntimeView
+	failed   chan error
 	canceled <-chan struct{}
 }
 
@@ -169,7 +170,9 @@ func (s *session) handshake() sample.CloseReason {
 		if err := s.socket.conn.SetReadDeadline(time.Time{}); err != nil {
 			return sample.HandshakeError
 		}
-		s.observePolicy()
+		if err := s.observePolicy(); err != nil {
+			return writeOrInternal(err)
+		}
 		s.server.collector.Label(s.id, s.label, s.server.clock.Now(), s.policy.Generation)
 		err := s.writeControl(Message{
 			Type: "welcome", Version: ProtocolVersion, PID: s.server.pid, Session: s.id, Generation: s.policy.Generation,
@@ -211,7 +214,9 @@ func (s *session) serve() sample.CloseReason {
 			alarm.Fired()
 		case <-again:
 		case <-s.updates:
-			s.observePolicy()
+			if err := s.observePolicy(); err != nil {
+				return writeOrInternal(err)
+			}
 		case request := <-s.inspections:
 			s.inspect(request)
 		case action := <-s.operator:
@@ -225,12 +230,28 @@ func (s *session) serve() sample.CloseReason {
 	}
 }
 
-func (s *session) observePolicy() {
+func (s *session) observePolicy() error {
 	current := s.server.store.Current()
-	if current.Generation > s.policy.Generation {
-		s.policy = current
-		s.server.collector.Applied(s.id, current.Generation, s.server.clock.Now())
+	if current.Generation <= s.policy.Generation {
+		return nil
 	}
+	s.policy = current
+	// Open batches must not wait out the window captured before the
+	// switch: re-base them onto the new rule and re-arm their flush
+	// deadlines so a stuck head is released on the new schedule.
+	now := s.server.clock.Now()
+	for _, change := range s.queue.RetuneAll(now, s.policy.Resolve) {
+		if !change.Deadline.After(now) {
+			// The re-based window has already elapsed: seal it on this
+			// pump instead of waiting for a timer that cannot fire.
+			change = s.queue.Expire(now, change.Stream)
+		}
+		if err := s.applyChange(change); err != nil {
+			return err
+		}
+	}
+	s.server.collector.Applied(s.id, current.Generation, now)
+	return nil
 }
 
 func (s *session) nextWake() time.Time {
@@ -267,7 +288,13 @@ func (s *session) inspect(request inspection) {
 		return
 	default:
 	}
-	s.observePolicy()
+	if err := s.observePolicy(); err != nil {
+		select {
+		case request.failed <- err:
+		default:
+		}
+		return
+	}
 	view := RuntimeView{
 		Session: s.id, Label: s.label, Generation: s.policy.Generation,
 		Queue: s.queue.Counts(), Deadlines: s.deadlines.View(request.detail),
@@ -294,7 +321,9 @@ func (s *session) receive(received input) sample.CloseReason {
 	if received.err != nil {
 		return s.receiveError(received)
 	}
-	s.observePolicy()
+	if err := s.observePolicy(); err != nil {
+		return writeOrInternal(err)
+	}
 	if err := s.command(received.command); err != nil {
 		return writeOrInternal(err)
 	}

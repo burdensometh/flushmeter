@@ -101,6 +101,15 @@ func newBatch(now time.Time, selection policy.Selection) *openBatch {
 	}
 }
 
+// retune adopts a freshly resolved profile without sealing the batch, so
+// records that arrive before the new deadline keep merging into it. Sealed
+// and in-flight batches keep the rule captured when they were sealed.
+func (batch *openBatch) retune(now time.Time, selection policy.Selection) {
+	profile := selection.Profile
+	batch.selection = selection
+	batch.window.Rebase(now, profile.WindowDuration(), profile.AgeLimit(), profile.Mode == policy.Deadline)
+}
+
 func (batch *openBatch) wouldExceed(bytes int) bool {
 	return len(batch.records) > 0 && bytes > batch.selection.Profile.BatchBytes-batch.bytes
 }

@@ -24,6 +24,19 @@ func (w *Window) Touch(now time.Time) {
 	}
 }
 
+// Rebase swaps in a shortened timing profile while keeping the batch's
+// accepted history. The quiet anchor follows the mode of the replacement:
+// a quiet window measures from the most recent record, a deadline window
+// from the first accepted record. The hard limit always starts at the
+// original first-accept timestamp so aging records cannot be extended.
+func (w *Window) Rebase(now time.Time, quiet, maxAge time.Duration, fixed bool) {
+	w.quiet, w.maxAge, w.fixed = quiet, maxAge, fixed
+	w.limit = w.first.Add(maxAge)
+	if now.After(w.last) {
+		w.last = now
+	}
+}
+
 func (w Window) Deadline() time.Time {
 	start := w.last
 	if w.fixed {

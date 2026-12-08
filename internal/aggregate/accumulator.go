@@ -127,6 +127,35 @@ func (a *Accumulator) FlushAll(now time.Time, cause Cause) []Mutation {
 	return changes
 }
 
+// RetuneAll re-resolves every still-open batch against a freshly observed
+// policy snapshot. Open batches adopt the new timing and size profile in
+// place instead of waiting out the window captured when they opened; ready
+// and in-flight batches are untouched because their rule is already sealed.
+// Each returned mutation carries the stream's re-based flush deadline,
+// which may already be at or before now when the new window has elapsed.
+func (a *Accumulator) RetuneAll(now time.Time, resolve func(string) policy.Selection) []Mutation {
+	names := make([]string, 0, len(a.streams))
+	for name, stream := range a.streams {
+		if stream.batch != nil {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	changes := make([]Mutation, 0, len(names))
+	for _, name := range names {
+		stream := a.streams[name]
+		batch := stream.batch
+		selection := resolve(name)
+		if batch.selection.Generation != selection.Generation || batch.selection.Profile != selection.Profile ||
+			batch.selection.Prefix != selection.Prefix {
+			batch.retune(now, selection)
+		}
+		change := Mutation{Stream: name, Deadline: batch.window.Deadline()}
+		changes = append(changes, change)
+	}
+	return changes
+}
+
 func (a *Accumulator) seal(now time.Time, stream *streamState, cause Cause) Frame {
 	batch := stream.batch
 	a.nextBatch++

@@ -42,7 +42,10 @@ func (s *session) perform(action sessionAction) {
 		return
 	default:
 	}
-	s.observePolicy()
+	if err := s.observePolicy(); err != nil {
+		action.result <- actionReply{err: err}
+		return
+	}
 	now := s.server.clock.Now()
 	out := ActionView{
 		Session: s.id, Operation: action.operation, Stream: action.stream, Generation: s.policy.Generation,
