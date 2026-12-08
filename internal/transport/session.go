@@ -70,7 +70,7 @@ func newSession(server *Server, id uint64, socket *socket) *session {
 		receiver: make(chan input, opts.Inputs), inspections: make(chan inspection),
 		operator: make(chan sessionAction),
 		closing:  make(chan struct{}), done: make(chan struct{}), readerDone: make(chan struct{}),
-		queue:     aggregate.New(opts.Aggregate),
+		queue:     aggregate.NewWithWireSizer(opts.Aggregate, frameWireBytes),
 		deadlines: schedule.NewQueue(opts.Aggregate.Streams + opts.Receipt.InFlight),
 		ledger:    receipt.New(opts.Receipt),
 	}

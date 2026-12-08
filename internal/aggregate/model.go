@@ -35,6 +35,20 @@ func (limits Limits) Validate() error {
 	return nil
 }
 
+// Input error codes returned by the accumulator and surfaced as protocol
+// error messages. A rejection never advances the stream sequence.
+const (
+	CodeSequence          = "sequence"
+	CodeSequenceExhausted = "sequence_exhausted"
+	CodeQueueFull         = "queue_full"
+	CodeStream            = "stream"
+	CodeStreamLimit       = "stream_limit"
+	CodePayload           = "payload"
+	// CodeFrameLimit marks a record whose own data frame would exceed the
+	// stream's configured wire-byte frame budget.
+	CodeFrameLimit = "frame_limit"
+)
+
 type InputError struct {
 	Code     string
 	Detail   string
@@ -87,22 +101,20 @@ func (f Frame) Count() int {
 }
 
 type openBatch struct {
+	id        uint64
 	selection policy.Selection
 	window    schedule.Window
 	records   []Record
 	bytes     int
 }
 
-func newBatch(now time.Time, selection policy.Selection) *openBatch {
+func newBatch(id uint64, now time.Time, selection policy.Selection) *openBatch {
 	profile := selection.Profile
 	return &openBatch{
+		id:        id,
 		selection: selection,
 		window:    schedule.Open(now, profile.WindowDuration(), profile.AgeLimit(), profile.Mode == policy.Deadline),
 	}
-}
-
-func (batch *openBatch) wouldExceed(bytes int) bool {
-	return len(batch.records) > 0 && bytes > batch.selection.Profile.BatchBytes-batch.bytes
 }
 
 func (batch *openBatch) add(now time.Time, seq uint64, payload string, bytes int) {
@@ -127,11 +139,11 @@ type streamState struct {
 
 func (s *streamState) checkSequence(seq uint64) error {
 	if s.last == ^uint64(0) {
-		return &InputError{Code: "sequence_exhausted", Detail: "stream sequence is exhausted"}
+		return &InputError{Code: CodeSequenceExhausted, Detail: "stream sequence is exhausted"}
 	}
 	expected := s.last + 1
 	if seq != expected {
-		return &InputError{Code: "sequence", Detail: fmt.Sprintf("expected sequence %d", expected), Expected: expected}
+		return &InputError{Code: CodeSequence, Detail: fmt.Sprintf("expected sequence %d", expected), Expected: expected}
 	}
 	return nil
 }

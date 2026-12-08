@@ -31,6 +31,8 @@ Each UTF-8 JSON object ends in a newline. The first command is `{"op":"hello","v
 
 A `data` response contains batch ID, stream, first and last sequences, generation, attempt, sealing cause, and the ordered records. A retry retains batch ID, generation, and values. The next batch in the same stream waits for the current batch to reach a terminal state. Other streams may progress in between. A terminal `delivery` response reports exhausted attempts. A malformed line receives an error. Oversize and truncated lines end the session.
 
+Each stream's `batch_bytes` profile value is a hard budget for the **actual outbound wire frame**, measured as the exact compact JSON `data` line including every envelope and record marker, all JSON escape expansion (quotes, backslashes, control characters, and HTML-sensitive runes), and the trailing newline. Records are greedily packed by that yardstick: when the next record would push the frame past the budget, the current prefix is sealed as its own batch and the record starts a new one. Split pieces keep contiguous sequences and advance in the stream's original order; each piece has its own batch ID and receipt, and retries of a piece reuse that batch ID and its exact records. If a single record's own frame already exceeds the active budget, `pub` is rejected with an `error` message carrying `code:"frame_limit"` and the unconsumed `expected_seq`; no sequence is advanced and no batch is created, so the caller can resubmit a compliant record with the same sequence and succeed. The protocol-wide `MaxFrameBytes` (2 MiB) remains the absolute encode ceiling.
+
 ## Configuration and observation
 
 | HTTP route | Behavior |

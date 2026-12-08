@@ -2,6 +2,7 @@ package aggregate
 
 import (
 	"container/list"
+	"fmt"
 	"sort"
 	"time"
 	"unicode/utf8"
@@ -15,10 +16,26 @@ type Accumulator struct {
 	ready     list.List
 	nextBatch uint64
 	counts    Counts
+	wireSize  WireSizer
 }
 
 func New(limits Limits) *Accumulator {
-	return &Accumulator{limits: limits, streams: make(map[string]*streamState)}
+	return &Accumulator{
+		limits:   limits,
+		streams:  make(map[string]*streamState),
+		wireSize: wireSizeJSON,
+	}
+}
+
+// NewWithWireSizer installs the exact on-wire frame sizer used for budget
+// packing. The transport passes the encoder that marshals the real data
+// Message, so packing accounts for the same bytes the socket writes.
+func NewWithWireSizer(limits Limits, sizer WireSizer) *Accumulator {
+	a := New(limits)
+	if sizer != nil {
+		a.wireSize = sizer
+	}
+	return a
 }
 
 func (a *Accumulator) Accept(now time.Time, name string, seq uint64, payload string, selection policy.Selection) (Mutation, error) {
@@ -29,23 +46,44 @@ func (a *Accumulator) Accept(now time.Time, name string, seq uint64, payload str
 	}
 	size := len(payload) + recordCost
 	if a.counts.Records() == a.limits.Records || size > a.limits.Bytes-a.counts.Bytes() {
-		return change, &InputError{Code: "queue_full", Detail: "session queue is full", Expected: seq}
+		return change, &InputError{Code: CodeQueueFull, Detail: "session queue is full", Expected: seq}
 	}
+
+	// A single record must fit inside one wire frame under the stream's
+	// active frame budget. This gate runs before any state mutation: the
+	// sequence is not advanced and no batch is created or sealed, so the
+	// caller can resubmit a compliant record with the same sequence.
+	record := Record{Sequence: seq, Payload: payload}
+	nextID := a.nextBatch + 1
+	if bound := a.loneRecordWireBound(name, selection, record, nextID); bound > selection.Profile.BatchBytes {
+		return change, &InputError{
+			Code:     CodeFrameLimit,
+			Detail:   fmt.Sprintf("record frame is %d wire bytes including markers and newline; the active frame budget is %d bytes", bound, selection.Profile.BatchBytes),
+			Expected: seq,
+		}
+	}
+
 	if stream == nil {
 		stream = &streamState{name: name}
 		a.streams[name] = stream
 	}
 
 	if stream.batch != nil {
+		batch := stream.batch
 		switch {
-		case !stream.batch.window.Deadline().After(now):
+		case !batch.window.Deadline().After(now):
 			change.sealed(a.seal(now, stream, CauseDeadline))
-		case stream.batch.wouldExceed(size):
+		case a.groupOverWireBudget(batch, name, Record{Sequence: seq, Payload: payload, Accepted: now}):
+			// The candidate would make the exact on-wire frame exceed the
+			// captured batch budget; seal the prefix and start a new batch
+			// with this record. The split pieces keep contiguous sequences
+			// and advance in stream order.
 			change.sealed(a.seal(now, stream, CauseSize))
 		}
 	}
 	if stream.batch == nil {
-		stream.batch = newBatch(now, selection)
+		stream.batch = newBatch(a.nextBatch+1, now, selection)
+		a.nextBatch++
 		a.counts.OpenBatches++
 	}
 
@@ -54,7 +92,7 @@ func (a *Accumulator) Accept(now time.Time, name string, seq uint64, payload str
 	change.Accepted = true
 	a.counts.OpenRecords++
 	a.counts.OpenBytes += size
-	if stream.batch.full() {
+	if stream.batch.full() || a.batchAtWireBudget(stream.batch, name) {
 		change.sealed(a.seal(now, stream, CauseSize))
 	} else {
 		change.Deadline = stream.batch.window.Deadline()
@@ -62,20 +100,35 @@ func (a *Accumulator) Accept(now time.Time, name string, seq uint64, payload str
 	return change, nil
 }
 
+// groupOverWireBudget reports whether appending candidate to batch would push
+// the conservative exact wire upper bound past the batch's frame budget.
+func (a *Accumulator) groupOverWireBudget(batch *openBatch, name string, candidate Record) bool {
+	records := make([]Record, 0, len(batch.records)+1)
+	records = append(records, batch.records...)
+	records = append(records, candidate)
+	return a.wireUpperBound(batch, name, records) > batch.selection.Profile.BatchBytes
+}
+
+// batchAtWireBudget reports whether the current group already reaches its
+// wire budget under the conservative upper bound, so it can be sealed now.
+func (a *Accumulator) batchAtWireBudget(batch *openBatch, name string) bool {
+	return a.wireUpperBound(batch, name, batch.records) >= batch.selection.Profile.BatchBytes
+}
+
 func (a *Accumulator) checkInput(name string, seq uint64, payload string) (*streamState, error) {
 	if !policy.ValidName(name) {
-		return nil, &InputError{Code: "stream", Detail: "invalid stream name"}
+		return nil, &InputError{Code: CodeStream, Detail: "invalid stream name"}
 	}
 	if len(payload) > MaxPayload || !utf8.ValidString(payload) {
-		return nil, &InputError{Code: "payload", Detail: "payload is not valid UTF-8 or exceeds the record limit"}
+		return nil, &InputError{Code: CodePayload, Detail: "payload is not valid UTF-8 or exceeds the record limit"}
 	}
 	stream := a.streams[name]
 	if stream == nil {
 		if seq != 1 {
-			return nil, &InputError{Code: "sequence", Detail: "new stream must start at sequence 1", Expected: 1}
+			return nil, &InputError{Code: CodeSequence, Detail: "new stream must start at sequence 1", Expected: 1}
 		}
 		if len(a.streams) >= a.limits.Streams {
-			return nil, &InputError{Code: "stream_limit", Detail: "session stream limit reached"}
+			return nil, &InputError{Code: CodeStreamLimit, Detail: "session stream limit reached"}
 		}
 		return nil, nil
 	}
@@ -129,8 +182,7 @@ func (a *Accumulator) FlushAll(now time.Time, cause Cause) []Mutation {
 
 func (a *Accumulator) seal(now time.Time, stream *streamState, cause Cause) Frame {
 	batch := stream.batch
-	a.nextBatch++
-	frame := Frame{a.nextBatch, stream.name, batch.records, batch.selection, now, cause, batch.bytes}
+	frame := Frame{ID: batch.id, Stream: stream.name, Records: batch.records, Selection: batch.selection, Sealed: now, Cause: cause, Bytes: batch.bytes}
 	stream.batch = nil
 	stream.ready++
 	stream.readyRecords += frame.Count()
