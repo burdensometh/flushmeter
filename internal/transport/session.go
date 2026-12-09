@@ -39,6 +39,7 @@ type RuntimeView struct {
 	OldestReady          *aggregate.ReadyView   `json:"oldest_ready,omitempty"`
 	OldestOpen           *aggregate.OpenHead    `json:"oldest_open,omitempty"`
 	CreditBlockedStreams int                    `json:"credit_blocked_streams"`
+	Backlog              BacklogReport          `json:"backlog"`
 }
 
 type session struct {
@@ -268,10 +269,16 @@ func (s *session) inspect(request inspection) {
 	default:
 	}
 	s.observePolicy()
+	now := s.server.clock.Now()
+	pressure, blockedStreams := s.queue.Pressure(s.ledger.CanStart)
 	view := RuntimeView{
 		Session: s.id, Label: s.label, Generation: s.policy.Generation,
 		Queue: s.queue.Counts(), Deadlines: s.deadlines.View(request.detail),
 		SchedulerLag: s.lag.View(), Receipt: s.ledger.View(request.detail),
+		OldestReady:          pressure,
+		CreditBlockedStreams: blockedStreams,
+		OldestOpen:           s.queue.OldestOpen(),
+		Backlog:              s.assembleBacklog(now, request.detail, pressure, blockedStreams),
 	}
 	if request.detail {
 		view.Streams = s.queue.Streams()
@@ -280,8 +287,6 @@ func (s *session) inspect(request inspection) {
 			view.Socket = &state
 		}
 	}
-	view.OldestReady, view.CreditBlockedStreams = s.queue.Pressure(s.ledger.CanStart)
-	view.OldestOpen = s.queue.OldestOpen()
 	if !s.drainAt.IsZero() {
 		deadline := s.drainAt
 		view.Draining = true

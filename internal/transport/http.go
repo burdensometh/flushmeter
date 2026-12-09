@@ -15,6 +15,7 @@ func (s *Server) RegisterHTTP(mux *http.ServeMux) {
 	mux.HandleFunc("/runtime/limits", s.limitsHTTP)
 	mux.HandleFunc("/runtime/sessions/{id}/{op}", s.actionHTTP)
 	mux.HandleFunc("/health", s.healthHTTP)
+	s.registerBacklogRoutes(mux)
 }
 
 func (s *Server) healthHTTP(w http.ResponseWriter, r *http.Request) {

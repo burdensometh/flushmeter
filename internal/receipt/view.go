@@ -89,6 +89,7 @@ type Pending struct {
 
 type View struct {
 	Active   int       `json:"active"`
+	Records  int       `json:"records"`
 	Bytes    int       `json:"bytes"`
 	Counters Counters  `json:"counters"`
 	Pending  []Pending `json:"pending,omitempty"`
@@ -96,7 +97,7 @@ type View struct {
 }
 
 func (l *Ledger) View(detail bool) View {
-	out := View{Active: len(l.active), Bytes: l.bytes, Counters: l.counts}
+	out := View{Active: len(l.active), Records: l.records, Bytes: l.bytes, Counters: l.counts}
 	if !detail {
 		return out
 	}

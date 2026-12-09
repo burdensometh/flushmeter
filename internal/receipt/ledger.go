@@ -101,6 +101,7 @@ type Ledger struct {
 	active   map[uint64]*Delivery
 	streams  map[string]uint64
 	bytes    int
+	records  int
 	history  resultRing
 	counts   Counters
 	progress map[string]*StreamProgress
@@ -134,6 +135,7 @@ func (l *Ledger) Begin(frame aggregate.Frame) error {
 	l.streams[frame.Stream] = frame.ID
 	l.active[frame.ID] = &Delivery{Frame: frame}
 	l.bytes += frame.Bytes
+	l.records += frame.Count()
 	if len(l.active) > l.counts.HighWater {
 		l.counts.HighWater = len(l.active)
 	}
@@ -250,6 +252,7 @@ func (l *Ledger) finish(delivery *Delivery, now time.Time, state State) *Result 
 	delete(l.active, frame.ID)
 	delete(l.streams, frame.Stream)
 	l.bytes -= frame.Bytes
+	l.records -= frame.Count()
 	l.history.push(result)
 	l.counts.commit(result)
 	l.recordProgress(result)

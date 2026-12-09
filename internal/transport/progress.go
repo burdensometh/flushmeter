@@ -12,6 +12,7 @@ type Progress struct {
 	DrainDeadline  *time.Time              `json:"drain_deadline,omitempty"`
 	Queued         aggregate.Counts        `json:"queued"`
 	ActiveBatches  int                     `json:"active_batches"`
+	Backlog        *BacklogReport          `json:"backlog,omitempty"`
 	Stream         *aggregate.StreamCounts `json:"stream,omitempty"`
 	StreamInFlight *receipt.Pending        `json:"stream_in_flight,omitempty"`
 	StreamDelivery *receipt.StreamProgress `json:"stream_delivery,omitempty"`
@@ -19,10 +20,12 @@ type Progress struct {
 }
 
 func (s *session) progress(command Command) error {
+	report := s.buildBacklog(s.server.clock.Now(), false)
 	result := Progress{
 		Queued:        s.queue.Counts(),
 		ActiveBatches: s.ledger.View(false).Active,
 		Draining:      !s.drainAt.IsZero(),
+		Backlog:       &report,
 	}
 	if result.Draining {
 		deadline := s.drainAt
