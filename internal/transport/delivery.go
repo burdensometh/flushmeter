@@ -201,7 +201,7 @@ func (s *session) write(message Message, lane sample.Lane) error {
 	if err != nil {
 		return err
 	}
-	err = s.socket.send(packet, lane)
+	err = s.socket.send(packet, lane, message.Generation)
 	if err != nil {
 		s.noteWriteFailure(message, lane, err)
 	}

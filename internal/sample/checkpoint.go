@@ -3,12 +3,21 @@ package sample
 import "time"
 
 type checkpoint struct {
-	at      time.Time
-	event   uint64
-	io      [laneCount]IOCounts
-	total   Totals
-	latency series
-	active  bool
+	at          time.Time
+	event       uint64
+	io          [laneCount]IOCounts
+	total       Totals
+	latency     series
+	generations map[uint64]generationData
+	active      bool
+}
+
+func cloneGenerations(source map[uint64]*generationData) map[uint64]generationData {
+	out := make(map[uint64]generationData, len(source))
+	for generation, slot := range source {
+		out[generation] = *slot
+	}
+	return out
 }
 
 func (c *Collector) checkpoint(now time.Time, session uint64) (checkpoint, bool) {
@@ -19,6 +28,7 @@ func (c *Collector) checkpoint(now time.Time, session uint64) (checkpoint, bool)
 		reading.io = c.io
 		reading.total = c.totals
 		reading.latency = c.latency
+		reading.generations = cloneGenerations(c.generations)
 		reading.active = true
 		return reading, true
 	}
@@ -29,6 +39,7 @@ func (c *Collector) checkpoint(now time.Time, session uint64) (checkpoint, bool)
 	reading.io = state.io
 	reading.total = state.totals
 	reading.latency = state.latency
+	reading.generations = cloneGenerations(state.generations)
 	reading.active = state.state.Closed == nil
 	return reading, true
 }
@@ -123,19 +134,20 @@ func changedLatency(last, first series) WindowLatency {
 }
 
 type Interval struct {
-	PID           int           `json:"pid"`
-	Session       uint64        `json:"session,omitempty"`
-	From          time.Time     `json:"from"`
-	Through       time.Time     `json:"through"`
-	AfterEvent    uint64        `json:"after_event"`
-	ThroughEvent  uint64        `json:"through_event"`
-	BeganActive   bool          `json:"began_active"`
-	EndedActive   bool          `json:"ended_active"`
-	ActiveAtStart uint64        `json:"active_at_start"`
-	ActiveAtEnd   uint64        `json:"active_at_end"`
-	Counts        Changes       `json:"counts"`
-	IO            IOView        `json:"io"`
-	Latency       WindowLatency `json:"latency"`
+	PID           int                 `json:"pid"`
+	Session       uint64              `json:"session,omitempty"`
+	From          time.Time           `json:"from"`
+	Through       time.Time           `json:"through"`
+	AfterEvent    uint64              `json:"after_event"`
+	ThroughEvent  uint64              `json:"through_event"`
+	BeganActive   bool                `json:"began_active"`
+	EndedActive   bool                `json:"ended_active"`
+	ActiveAtStart uint64              `json:"active_at_start"`
+	ActiveAtEnd   uint64              `json:"active_at_end"`
+	Counts        Changes             `json:"counts"`
+	IO            IOView              `json:"io"`
+	Latency       WindowLatency       `json:"latency"`
+	Generations   []GenerationSamples `json:"generations,omitempty"`
 }
 
 func interval(pid int, session uint64, first, last checkpoint) Interval {
@@ -144,8 +156,9 @@ func interval(pid int, session uint64, first, last checkpoint) Interval {
 		AfterEvent: first.event, ThroughEvent: last.event,
 		BeganActive: first.active, EndedActive: last.active,
 		ActiveAtStart: first.total.Active, ActiveAtEnd: last.total.Active,
-		Counts:  changedCounters(last.total, first.total),
-		IO:      changedIO(last.io, first.io),
-		Latency: changedLatency(last.latency, first.latency),
+		Counts:      changedCounters(last.total, first.total),
+		IO:          changedIO(last.io, first.io),
+		Latency:     changedLatency(last.latency, first.latency),
+		Generations: changedGenerations(last.generations, first.generations),
 	}
 }

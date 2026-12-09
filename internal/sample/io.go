@@ -20,10 +20,11 @@ const (
 )
 
 type IOCall struct {
-	Lane   Lane
-	Asked  int
-	Bytes  int
-	Result IOResult
+	Lane       Lane
+	Asked      int
+	Bytes      int
+	Result     IOResult
+	Generation uint64
 }
 
 type IOCounts struct {

@@ -38,7 +38,7 @@ func (s *socket) Read(data []byte) (int, error) {
 	err := s.raw.Read(func(fd uintptr) bool {
 		for {
 			n, readErr = syscall.Read(int(fd), data)
-			s.record(sample.Read, len(data), n, readErr)
+			s.record(sample.Read, len(data), n, readErr, 0)
 			switch {
 			case readErr == syscall.EINTR:
 				continue
@@ -74,7 +74,7 @@ func (err *socketWriteError) Unwrap() error {
 	return err.Cause
 }
 
-func (s *socket) send(packet []byte, lane sample.Lane) error {
+func (s *socket) send(packet []byte, lane sample.Lane, generation uint64) error {
 	if err := s.conn.SetWriteDeadline(time.Now().Add(s.timeout)); err != nil {
 		return &socketWriteError{Cause: err}
 	}
@@ -84,7 +84,7 @@ func (s *socket) send(packet []byte, lane sample.Lane) error {
 		if s.maxChunk > 0 && len(chunk) > s.maxChunk {
 			chunk = chunk[:s.maxChunk]
 		}
-		n, err := s.sendChunk(chunk, lane)
+		n, err := s.sendChunk(chunk, lane, generation)
 		if err != nil {
 			return &socketWriteError{Sent: position, Cause: err}
 		}
@@ -96,13 +96,13 @@ func (s *socket) send(packet []byte, lane sample.Lane) error {
 	return nil
 }
 
-func (s *socket) sendChunk(data []byte, lane sample.Lane) (int, error) {
+func (s *socket) sendChunk(data []byte, lane sample.Lane, generation uint64) (int, error) {
 	var n int
 	var writeErr error
 	err := s.raw.Write(func(fd uintptr) bool {
 		for {
 			n, writeErr = syscall.SendmsgN(int(fd), data, nil, nil, syscall.MSG_NOSIGNAL)
-			s.record(lane, len(data), n, writeErr)
+			s.record(lane, len(data), n, writeErr, generation)
 			switch {
 			case writeErr == syscall.EINTR:
 				continue
@@ -119,7 +119,7 @@ func (s *socket) sendChunk(data []byte, lane sample.Lane) (int, error) {
 	return n, writeErr
 }
 
-func (s *socket) record(lane sample.Lane, asked, actual int, err error) {
+func (s *socket) record(lane sample.Lane, asked, actual int, err error, generation uint64) {
 	result := sample.OK
 	switch {
 	case err == nil:
@@ -130,7 +130,7 @@ func (s *socket) record(lane sample.Lane, asked, actual int, err error) {
 	default:
 		result = sample.Failed
 	}
-	s.log(sample.IOCall{Lane: lane, Asked: asked, Bytes: actual, Result: result})
+	s.log(sample.IOCall{Lane: lane, Asked: asked, Bytes: actual, Result: result, Generation: generation})
 }
 
 func blocked(err error) bool {

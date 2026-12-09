@@ -64,6 +64,53 @@ func (s series) report(detail bool) Latencies {
 	return Latencies{s.head.report(detail), s.record.report(detail), s.scheduler.report(detail), s.ack.report(detail)}
 }
 
+// generationData attributes work to the policy generation that a batch
+// actually used. Sends, data-plane writes, batch-head latency and terminal
+// receipts are recorded here as they happen, independent of the event
+// journal, so a settled interval can still be read after the journal wraps.
+type generationTotals struct {
+	sentBatches      uint64
+	sentRecords      uint64
+	retryWrites      uint64
+	confirmedRecords uint64
+	exhaustedBatches uint64
+	abandonedBatches uint64
+}
+
+type generationIO struct {
+	data  IOCounts
+	retry IOCounts
+}
+
+func (g *generationIO) record(call IOCall) {
+	switch call.Lane {
+	case Data:
+		g.data.record(call)
+	case Retry:
+		g.retry.record(call)
+	}
+}
+
+type generationLatency struct {
+	head histogram
+	ack  histogram
+}
+
+type generationData struct {
+	totals  generationTotals
+	io      generationIO
+	latency generationLatency
+}
+
+func generationSlot(buckets map[uint64]*generationData, generation uint64) *generationData {
+	slot := buckets[generation]
+	if slot == nil {
+		slot = &generationData{}
+		buckets[generation] = slot
+	}
+	return slot
+}
+
 type StreamReport struct {
 	Stream           string       `json:"stream"`
 	InitialBatches   uint64       `json:"initial_batches"`
@@ -93,12 +140,13 @@ type Session struct {
 }
 
 type sessionData struct {
-	state     Session
-	io        [laneCount]IOCounts
-	totals    Totals
-	latency   series
-	streams   map[string]*streamSeries
-	untracked uint64
+	state       Session
+	io          [laneCount]IOCounts
+	totals      Totals
+	latency     series
+	streams     map[string]*streamSeries
+	generations map[uint64]*generationData
+	untracked   uint64
 }
 
 func (s *sessionData) stream(name string) *streamSeries {
@@ -114,23 +162,25 @@ func (s *sessionData) stream(name string) *streamSeries {
 }
 
 type Collector struct {
-	mu         sync.RWMutex
-	pid        int
-	started    time.Time
-	totals     Totals
-	io         [laneCount]IOCounts
-	latency    series
-	closing    map[CloseReason]uint64
-	sessions   map[uint64]*sessionData
-	closedIDs  [closedHistory]uint64
-	closedNext int
-	Journal    *Journal
+	mu          sync.RWMutex
+	pid         int
+	started     time.Time
+	totals      Totals
+	io          [laneCount]IOCounts
+	latency     series
+	generations map[uint64]*generationData
+	closing     map[CloseReason]uint64
+	sessions    map[uint64]*sessionData
+	closedIDs   [closedHistory]uint64
+	closedNext  int
+	Journal     *Journal
 }
 
 func New(pid int, started time.Time, capacity int) *Collector {
 	return &Collector{
 		pid: pid, started: started, closing: make(map[CloseReason]uint64),
-		sessions: make(map[uint64]*sessionData), Journal: NewJournal(capacity),
+		sessions: make(map[uint64]*sessionData), generations: make(map[uint64]*generationData),
+		Journal: NewJournal(capacity),
 	}
 }
 
@@ -139,7 +189,8 @@ func (c *Collector) Open(id uint64, peer string, now time.Time) {
 	defer c.mu.Unlock()
 	c.sessions[id] = &sessionData{
 		state:   Session{ID: id, Peer: peer, Opened: now},
-		streams: make(map[string]*streamSeries), totals: Totals{Opened: 1, Active: 1},
+		streams: make(map[string]*streamSeries), generations: make(map[uint64]*generationData),
+		totals: Totals{Opened: 1, Active: 1},
 	}
 	c.totals.Opened++
 	c.totals.Active++
@@ -197,8 +248,16 @@ func (c *Collector) IO(id uint64, call IOCall) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.io[call.Lane].record(call)
+	if call.Generation != 0 && (call.Lane == Data || call.Lane == Retry) {
+		slot := generationSlot(c.generations, call.Generation)
+		slot.io.record(call)
+	}
 	if session := c.sessions[id]; session != nil {
 		session.io[call.Lane].record(call)
+		if call.Generation != 0 && (call.Lane == Data || call.Lane == Retry) {
+			slot := generationSlot(session.generations, call.Generation)
+			slot.io.record(call)
+		}
 	}
 }
 
@@ -236,11 +295,28 @@ func (c *Collector) Sent(id uint64, attempt receipt.Attempt, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	frame := attempt.Frame
+	generation := frame.Selection.Generation
+	if generation != 0 {
+		slot := generationSlot(c.generations, generation)
+		if attempt.Number == 1 {
+			slot.totals.sentBatches++
+			slot.totals.sentRecords += uint64(frame.Count())
+			slot.latency.head.add(frame.HeadAge(now))
+		} else {
+			slot.totals.retryWrites++
+		}
+	}
 	session := c.sessions[id]
 	if attempt.Number == 1 {
 		recordInitial(&c.totals, &c.latency, frame, now)
 		if session != nil {
 			recordInitial(&session.totals, &session.latency, frame, now)
+			if generation != 0 {
+				slot := generationSlot(session.generations, generation)
+				slot.totals.sentBatches++
+				slot.totals.sentRecords += uint64(frame.Count())
+				slot.latency.head.add(frame.HeadAge(now))
+			}
 			if series := session.stream(frame.Stream); series != nil {
 				series.initial++
 				series.records += uint64(frame.Count())
@@ -256,6 +332,10 @@ func (c *Collector) Sent(id uint64, attempt receipt.Attempt, now time.Time) {
 		c.totals.RetryWrites++
 		if session != nil {
 			session.totals.RetryWrites++
+			if generation != 0 {
+				slot := generationSlot(session.generations, generation)
+				slot.totals.retryWrites++
+			}
 			if series := session.stream(frame.Stream); series != nil {
 				series.retries++
 			}
@@ -263,7 +343,7 @@ func (c *Collector) Sent(id uint64, attempt receipt.Attempt, now time.Time) {
 	}
 	c.Journal.Append(Event{
 		At: now, Kind: "sent", Session: id, Stream: frame.Stream, Batch: frame.ID,
-		First: frame.First(), Last: frame.Last(), Generation: frame.Selection.Generation,
+		First: frame.First(), Last: frame.Last(), Generation: generation,
 		Attempt: attempt.Number, Records: frame.Count(), Reason: string(frame.Cause),
 		HeadUS: frame.HeadAge(now).Microseconds(),
 	})
@@ -281,8 +361,17 @@ func recordInitial(totals *Totals, latency *series, frame aggregate.Frame, now t
 func (c *Collector) Final(id uint64, result receipt.Result) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	generation := result.Generation
+	if generation != 0 {
+		slot := generationSlot(c.generations, generation)
+		recordResult(&slot.totals, &slot.latency, result)
+	}
 	recordFinal(&c.totals, &c.latency, result)
 	if session := c.sessions[id]; session != nil {
+		if generation != 0 {
+			slot := generationSlot(session.generations, generation)
+			recordResult(&slot.totals, &slot.latency, result)
+		}
 		recordFinal(&session.totals, &session.latency, result)
 		if series := session.streams[result.Stream]; series != nil && result.State == receipt.Confirmed {
 			series.confirmed += uint64(result.Records)
@@ -304,6 +393,24 @@ func recordFinal(totals *Totals, latency *series, result receipt.Result) {
 		totals.ExhaustedBatches++
 	default:
 		totals.AbandonedBatches++
+	}
+}
+
+// recordResult attributes a terminal receipt to the generation its batch
+// used. A confirmation made after a later generation publishes still lands
+// on the original batch's generation. The batch-head latency here is the
+// interval from the first write of the batch to its terminal receipt, so a
+// long-lived batch keeps its first-write head sample in the original
+// generation. Wire bytes and data-plane call counts come from generationIO.
+func recordResult(totals *generationTotals, latency *generationLatency, result receipt.Result) {
+	switch result.State {
+	case receipt.Confirmed:
+		totals.confirmedRecords += uint64(result.Records)
+		latency.ack.add(result.Ended.Sub(result.FirstWrite))
+	case receipt.Exhausted:
+		totals.exhaustedBatches++
+	default:
+		totals.abandonedBatches++
 	}
 }
 
