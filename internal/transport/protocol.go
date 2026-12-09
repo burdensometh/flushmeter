@@ -178,6 +178,7 @@ type Message struct {
 	Type          string             `json:"type"`
 	Code          string             `json:"code,omitempty"`
 	Detail        string             `json:"detail,omitempty"`
+	Mode          string             `json:"mode,omitempty"`
 	Version       int                `json:"version,omitempty"`
 	PID           int                `json:"pid,omitempty"`
 	Session       uint64             `json:"session,omitempty"`

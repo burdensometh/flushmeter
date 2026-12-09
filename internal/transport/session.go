@@ -2,6 +2,7 @@ package transport
 
 import (
 	"errors"
+	"io"
 	"sync"
 	"time"
 
@@ -30,6 +31,10 @@ type RuntimeView struct {
 	Generation           uint64                 `json:"generation"`
 	Draining             bool                   `json:"draining"`
 	DrainDeadline        *time.Time             `json:"drain_deadline,omitempty"`
+	HalfClose            HalfCloseView          `json:"half_close_drain"`
+	HalfCloseArmed       bool                   `json:"half_close_armed,omitempty"`
+	HalfCloseActive      bool                   `json:"half_close_active,omitempty"`
+	HalfCloseDeadline    *time.Time             `json:"half_close_deadline,omitempty"`
 	Queue                aggregate.Counts       `json:"queue"`
 	Streams              []aggregate.StreamView `json:"streams,omitempty"`
 	Deadlines            schedule.QueueView     `json:"deadlines"`
@@ -39,6 +44,57 @@ type RuntimeView struct {
 	OldestReady          *aggregate.ReadyView   `json:"oldest_ready,omitempty"`
 	OldestOpen           *aggregate.OpenHead    `json:"oldest_open,omitempty"`
 	CreditBlockedStreams int                    `json:"credit_blocked_streams"`
+}
+
+// HalfCloseView reports the per-connection half-close drain arming and the
+// active drain window opened when the peer closed its write direction.
+type HalfCloseView struct {
+	Armed         bool       `json:"armed"`
+	Active        bool       `json:"active"`
+	Observed      bool       `json:"observed"`
+	PeerClosed    bool       `json:"peer_closed,omitempty"`
+	ArmedAt       *time.Time `json:"armed_at,omitempty"`
+	ObservedAt    *time.Time `json:"observed_at,omitempty"`
+	Deadline      *time.Time `json:"deadline,omitempty"`
+	TimeoutMS     int64      `json:"timeout_ms,omitempty"`
+	SealedBatches int        `json:"sealed_batches,omitempty"`
+	SealedRecords int        `json:"sealed_records,omitempty"`
+}
+
+type halfCloseState struct {
+	armed         bool
+	timeout       time.Duration
+	armedAt       time.Time
+	active        bool
+	observedAt    time.Time
+	deadline      time.Time
+	sealedBatches int
+	sealedRecords int
+}
+
+func (h *halfCloseState) view() HalfCloseView {
+	view := HalfCloseView{
+		Armed:         h.armed,
+		Active:        h.active,
+		Observed:      h.active,
+		PeerClosed:    h.active,
+		SealedBatches: h.sealedBatches,
+		SealedRecords: h.sealedRecords,
+		TimeoutMS:     int64(h.timeout / time.Millisecond),
+	}
+	if !h.armedAt.IsZero() {
+		at := h.armedAt
+		view.ArmedAt = &at
+	}
+	if !h.observedAt.IsZero() {
+		at := h.observedAt
+		view.ObservedAt = &at
+	}
+	if !h.deadline.IsZero() {
+		at := h.deadline
+		view.Deadline = &at
+	}
+	return view
 }
 
 type session struct {
@@ -61,6 +117,7 @@ type session struct {
 	updates <-chan uint64
 	label   string
 	drainAt time.Time
+	hc      halfCloseState
 }
 
 func newSession(server *Server, id uint64, socket *socket) *session {
@@ -196,7 +253,11 @@ func (s *session) serve() sample.CloseReason {
 			return writeOrInternal(err)
 		}
 		now := s.server.clock.Now()
-		if !s.drainAt.IsZero() && (s.empty() || !s.drainAt.After(now)) {
+		if s.hc.active {
+			if !s.hc.deadline.IsZero() && !s.hc.deadline.After(now) {
+				return s.finishHalfCloseDrain()
+			}
+		} else if !s.drainAt.IsZero() && (s.empty() || !s.drainAt.After(now)) {
 			return s.finishDrain()
 		}
 		wake := alarm.Arm(s.nextWake())
@@ -235,6 +296,9 @@ func (s *session) observePolicy() {
 
 func (s *session) nextWake() time.Time {
 	at := s.drainAt
+	if s.hc.active && !s.hc.deadline.IsZero() && (at.IsZero() || s.hc.deadline.Before(at)) {
+		at = s.hc.deadline
+	}
 	if event, ok := s.deadlines.Peek(); ok && (at.IsZero() || event.At.Before(at)) {
 		at = event.At
 	}
@@ -287,6 +351,19 @@ func (s *session) inspect(request inspection) {
 		view.Draining = true
 		view.DrainDeadline = &deadline
 	}
+	view.HalfClose = s.hc.view()
+	if s.hc.armed {
+		view.HalfCloseArmed = true
+	}
+	if s.hc.active {
+		deadline := s.hc.deadline
+		view.HalfCloseActive = true
+		view.HalfCloseDeadline = &deadline
+		if view.DrainDeadline == nil {
+			view.Draining = true
+			view.DrainDeadline = &deadline
+		}
+	}
 	request.result <- view
 }
 
@@ -313,7 +390,66 @@ func (s *session) receiveError(received input) sample.CloseReason {
 		}
 		return ""
 	}
+	// A clean EOF is the peer closing its write direction (TCP FIN). For a
+	// session explicitly armed for maintenance half-close draining, keep the
+	// read side gone but the write side open and flush the accepted tail.
+	if errors.Is(received.err, io.EOF) && s.hc.armed && !s.hc.active {
+		return s.beginHalfCloseDrain(s.server.clock.Now())
+	}
 	return sample.PeerLost
+}
+
+// beginHalfCloseDrain opens the bounded half-close drain window: every open
+// batch is sealed immediately so all accepted-but-unsent records become
+// eligible for ordered delivery to the peer, which is still reading.
+func (s *session) beginHalfCloseDrain(now time.Time) sample.CloseReason {
+	s.hc.active = true
+	s.hc.observedAt = now
+	timeout := s.hc.timeout
+	if timeout <= 0 {
+		timeout = s.server.options.HalfCloseDrainTimeout
+	}
+	if timeout <= 0 {
+		timeout = s.server.options.DrainTimeout
+	}
+	s.hc.deadline = now.Add(timeout)
+	for _, change := range s.queue.FlushAll(now, aggregate.CauseHalfClose) {
+		if err := s.applyChange(change); err != nil {
+			return writeOrInternal(err)
+		}
+		s.hc.sealedBatches += change.SealedBatches
+		s.hc.sealedRecords += change.SealedRecords
+	}
+	s.server.collector.Journal.Append(sample.Event{
+		At: now, Kind: "half_close_drain", Session: s.id,
+		Records: s.hc.sealedRecords, Reason: "peer_write_closed",
+		Generation: s.policy.Generation,
+	})
+	return ""
+}
+
+// finishHalfCloseDrain closes the drain window at its deadline. Records still
+// queued mean the deadline was reached before delivery completed; batches that
+// were fully sent but never acknowledged remain active in the receipt ledger
+// until the session is torn down and are therefore still reported pending.
+func (s *session) finishHalfCloseDrain() sample.CloseReason {
+	queued := s.queue.Counts().Records()
+	inFlight := s.ledger.View(false).Active
+	code := "drained"
+	if queued > 0 {
+		code = "drain_timeout"
+	}
+	if err := s.writeControl(Message{
+		Type: "bye", Code: code, Mode: "half_close", Session: s.id,
+		Queued: queued, InFlight: inFlight,
+	}); err != nil {
+		return writeOrInternal(err)
+	}
+	s.server.collector.Journal.Append(sample.Event{
+		At: s.server.clock.Now(), Kind: "half_close_drain", Session: s.id,
+		Records: queued, Reason: code, Generation: s.policy.Generation,
+	})
+	return sample.NormalClose
 }
 
 func writeOrInternal(err error) sample.CloseReason {

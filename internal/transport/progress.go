@@ -10,6 +10,7 @@ import (
 type Progress struct {
 	Draining       bool                    `json:"draining"`
 	DrainDeadline  *time.Time              `json:"drain_deadline,omitempty"`
+	HalfClose      HalfCloseView           `json:"half_close_drain"`
 	Queued         aggregate.Counts        `json:"queued"`
 	ActiveBatches  int                     `json:"active_batches"`
 	Stream         *aggregate.StreamCounts `json:"stream,omitempty"`
@@ -23,10 +24,18 @@ func (s *session) progress(command Command) error {
 		Queued:        s.queue.Counts(),
 		ActiveBatches: s.ledger.View(false).Active,
 		Draining:      !s.drainAt.IsZero(),
+		HalfClose:     s.hc.view(),
 	}
 	if result.Draining {
 		deadline := s.drainAt
 		result.DrainDeadline = &deadline
+	}
+	if s.hc.active {
+		result.Draining = true
+		if result.DrainDeadline == nil {
+			deadline := s.hc.deadline
+			result.DrainDeadline = &deadline
+		}
 	}
 	if command.Stream != "" {
 		if stream, known := s.queue.Progress(command.Stream); known {

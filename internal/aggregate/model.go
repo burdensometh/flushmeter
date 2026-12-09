@@ -54,10 +54,11 @@ type Record struct {
 type Cause string
 
 const (
-	CauseDeadline Cause = "deadline"
-	CauseSize     Cause = "size"
-	CauseManual   Cause = "manual"
-	CauseDrain    Cause = "drain"
+	CauseDeadline  Cause = "deadline"
+	CauseSize      Cause = "size"
+	CauseManual    Cause = "manual"
+	CauseDrain     Cause = "drain"
+	CauseHalfClose Cause = "half_close"
 )
 
 type Frame struct {

@@ -19,15 +19,20 @@ type Options struct {
 	HandshakeTimeout time.Duration
 	WriteTimeout     time.Duration
 	DrainTimeout     time.Duration
-	Aggregate        aggregate.Limits
-	Receipt          receipt.Limits
+	// HalfCloseDrainTimeout bounds the window in which an operator-armed
+	// connection flushes accepted records after its peer half-closes its
+	// write direction (FIN) while keeping the read direction open.
+	HalfCloseDrainTimeout time.Duration
+	Aggregate             aggregate.Limits
+	Receipt               receipt.Limits
 }
 
 func DefaultOptions() Options {
 	return Options{
 		MaxConnections: 64, Inputs: 32, WorkBurst: 16, RequestBytes: MaxRequestBytes,
 		HandshakeTimeout: 3 * time.Second, WriteTimeout: time.Second, DrainTimeout: 3 * time.Second,
-		Aggregate: aggregate.DefaultLimits(), Receipt: receipt.DefaultLimits(),
+		HalfCloseDrainTimeout: 3 * time.Second,
+		Aggregate:             aggregate.DefaultLimits(), Receipt: receipt.DefaultLimits(),
 	}
 }
 
@@ -54,6 +59,7 @@ func (opts Options) Validate() error {
 	}{
 		{"handshake timeout", opts.HandshakeTimeout}, {"write timeout", opts.WriteTimeout},
 		{"drain timeout", opts.DrainTimeout},
+		{"half-close drain timeout", opts.HalfCloseDrainTimeout},
 	}
 	for _, subject := range times {
 		if subject.timeout < 10*time.Millisecond || subject.timeout > time.Minute {

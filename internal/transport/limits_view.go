@@ -49,6 +49,7 @@ type SocketLimits struct {
 	HandshakeMS         int64 `json:"handshake_ms"`
 	WriteMS             int64 `json:"write_ms"`
 	DrainMS             int64 `json:"drain_ms"`
+	HalfCloseDrainMS    int64 `json:"half_close_drain_ms"`
 	WriteChunk          int   `json:"write_chunk"`
 	RequestedSendBuffer int   `json:"requested_send_buffer"`
 }
@@ -93,9 +94,11 @@ func receiptLimits(limits receipt.Limits) ReceiptLimits {
 
 func socketLimits(opts Options) SocketLimits {
 	return SocketLimits{
-		HandshakeMS: int64(opts.HandshakeTimeout / time.Millisecond),
-		WriteMS:     int64(opts.WriteTimeout / time.Millisecond),
-		DrainMS:     int64(opts.DrainTimeout / time.Millisecond), WriteChunk: opts.WriteChunk,
+		HandshakeMS:         int64(opts.HandshakeTimeout / time.Millisecond),
+		WriteMS:             int64(opts.WriteTimeout / time.Millisecond),
+		DrainMS:             int64(opts.DrainTimeout / time.Millisecond),
+		HalfCloseDrainMS:    int64(opts.HalfCloseDrainTimeout / time.Millisecond),
+		WriteChunk:          opts.WriteChunk,
 		RequestedSendBuffer: opts.SocketSendBuffer,
 	}
 }
