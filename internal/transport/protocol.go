@@ -30,7 +30,14 @@ type Command struct {
 	Batch    uint64  `json:"batch,omitempty"`
 	Last     uint64  `json:"last_seq,omitempty"`
 	Token    string  `json:"token,omitempty"`
-	present  field
+	// Rejection classification hints. The canonical spelling is the string
+	// "reason"; the other carriers accept common client spellings and are
+	// normalized by Command.rejectionDecision. All are optional so old
+	// reason-less nacks keep their retry behavior.
+	reasonHint any
+	rejectHint any
+	flagHint   any
+	present    field
 }
 
 type CommandError struct {
@@ -64,8 +71,13 @@ func (cmd Command) validate() error {
 		if !policy.ValidName(cmd.Stream) || cmd.Sequence == 0 || cmd.Payload == nil {
 			return invalid("pub_fields", "pub requires a valid stream, positive seq, and string payload")
 		}
-	case "ack", "nack":
+	case "ack":
 		allowed = batchField | lastField
+		if cmd.Batch == 0 || cmd.Last == 0 {
+			return invalid("ack_fields", "ack and nack require positive batch and last_seq")
+		}
+	case "nack", "reject", "permanent_reject", "permanent_nack":
+		allowed = batchField | lastField | reasonField | rejectField | flagField
 		if cmd.Batch == 0 || cmd.Last == 0 {
 			return invalid("ack_fields", "ack and nack require positive batch and last_seq")
 		}
@@ -108,6 +120,9 @@ const (
 	batchField
 	lastField
 	tokenField
+	reasonField
+	rejectField
+	flagField
 )
 
 type lineReader struct {
@@ -175,28 +190,32 @@ func limited(detail string) string {
 }
 
 type Message struct {
-	Type          string             `json:"type"`
-	Code          string             `json:"code,omitempty"`
-	Detail        string             `json:"detail,omitempty"`
-	Version       int                `json:"version,omitempty"`
-	PID           int                `json:"pid,omitempty"`
-	Session       uint64             `json:"session,omitempty"`
-	Generation    uint64             `json:"generation,omitempty"`
-	Token         string             `json:"token,omitempty"`
-	Stream        string             `json:"stream,omitempty"`
-	Batch         uint64             `json:"batch,omitempty"`
-	First         uint64             `json:"first_seq,omitempty"`
-	Last          uint64             `json:"last_seq,omitempty"`
-	Expected      uint64             `json:"expected_seq,omitempty"`
-	Attempt       int                `json:"attempt,omitempty"`
-	Cause         aggregate.Cause    `json:"cause,omitempty"`
-	Records       []aggregate.Record `json:"records,omitempty"`
-	SealedBatches int                `json:"sealed_batches,omitempty"`
-	Queued        int                `json:"queued,omitempty"`
-	InFlight      int                `json:"in_flight,omitempty"`
-	Outcome       receipt.Outcome    `json:"outcome,omitempty"`
-	State         receipt.State      `json:"state,omitempty"`
-	Progress      *Progress          `json:"progress,omitempty"`
+	Type           string             `json:"type"`
+	Code           string             `json:"code,omitempty"`
+	Detail         string             `json:"detail,omitempty"`
+	Version        int                `json:"version,omitempty"`
+	PID            int                `json:"pid,omitempty"`
+	Session        uint64             `json:"session,omitempty"`
+	Generation     uint64             `json:"generation,omitempty"`
+	Token          string             `json:"token,omitempty"`
+	Stream         string             `json:"stream,omitempty"`
+	Batch          uint64             `json:"batch,omitempty"`
+	First          uint64             `json:"first_seq,omitempty"`
+	Last           uint64             `json:"last_seq,omitempty"`
+	Expected       uint64             `json:"expected_seq,omitempty"`
+	Attempt        int                `json:"attempt,omitempty"`
+	Cause          aggregate.Cause    `json:"cause,omitempty"`
+	Records        []aggregate.Record `json:"records,omitempty"`
+	SealedBatches  int                `json:"sealed_batches,omitempty"`
+	Queued         int                `json:"queued,omitempty"`
+	InFlight       int                `json:"in_flight,omitempty"`
+	Outcome        receipt.Outcome    `json:"outcome,omitempty"`
+	State          receipt.State      `json:"state,omitempty"`
+	Reason         string             `json:"reason,omitempty"`
+	Rejection      string             `json:"rejection,omitempty"`
+	RejectionClass string             `json:"rejection_class,omitempty"`
+	Permanent      bool               `json:"permanent,omitempty"`
+	Progress       *Progress          `json:"progress,omitempty"`
 }
 
 func frameMessage(attempt receipt.Attempt) Message {

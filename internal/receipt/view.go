@@ -7,6 +7,7 @@ type Counters struct {
 	Retries          uint64 `json:"retries"`
 	ConfirmedBatches uint64 `json:"confirmed_batches"`
 	ConfirmedRecords uint64 `json:"confirmed_records"`
+	Rejected         uint64 `json:"rejected"`
 	Exhausted        uint64 `json:"exhausted"`
 	Disconnected     uint64 `json:"disconnected"`
 	WriteFailed      uint64 `json:"write_failed"`
@@ -21,6 +22,8 @@ func (c *Counters) commit(result Result) {
 	case Confirmed:
 		c.ConfirmedBatches++
 		c.ConfirmedRecords += uint64(result.Records)
+	case Rejected:
+		c.Rejected++
 	case Exhausted:
 		c.Exhausted++
 	case Disconnected:

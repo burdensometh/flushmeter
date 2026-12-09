@@ -41,6 +41,7 @@ type Totals struct {
 	RetryWrites          uint64 `json:"retry_writes"`
 	ConfirmedRecords     uint64 `json:"confirmed_records"`
 	ExhaustedBatches     uint64 `json:"exhausted_batches"`
+	RejectedBatches      uint64 `json:"rejected_batches"`
 	AbandonedBatches     uint64 `json:"abandoned_batches"`
 	DroppedQueuedRecords uint64 `json:"dropped_queued_records"`
 	PolicyUpdates        uint64 `json:"policy_updates"`
@@ -300,6 +301,9 @@ func recordFinal(totals *Totals, latency *series, result receipt.Result) {
 	case receipt.Confirmed:
 		totals.ConfirmedRecords += uint64(result.Records)
 		latency.ack.add(result.Ended.Sub(result.FirstWrite))
+	case receipt.Rejected:
+		// A permanent downstream refusal is settled, never confirmed.
+		totals.RejectedBatches++
 	case receipt.Exhausted:
 		totals.ExhaustedBatches++
 	default:

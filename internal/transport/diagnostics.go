@@ -44,7 +44,7 @@ func ioReason(err error) string {
 
 func (s *session) noteReceiptReply(command Command, reply receipt.Reply) {
 	switch reply.Outcome {
-	case receipt.BadPosition, receipt.Unknown, receipt.Duplicate, receipt.Terminal, receipt.RetryQueued:
+	case receipt.BadPosition, receipt.Unknown, receipt.Duplicate, receipt.Terminal, receipt.RetryQueued, receipt.Rejected:
 		s.server.collector.Journal.Append(sample.Event{
 			At: s.server.clock.Now(), Kind: "receipt_reply", Session: s.id,
 			Batch: command.Batch, Last: command.Last, Reason: string(reply.Outcome),

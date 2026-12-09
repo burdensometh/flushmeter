@@ -50,6 +50,7 @@ type Changes struct {
 	RetryWrites          uint64 `json:"retry_writes"`
 	ConfirmedRecords     uint64 `json:"confirmed_records"`
 	ExhaustedBatches     uint64 `json:"exhausted_batches"`
+	RejectedBatches      uint64 `json:"rejected_batches"`
 	AbandonedBatches     uint64 `json:"abandoned_batches"`
 	DroppedQueuedRecords uint64 `json:"dropped_queued_records"`
 }
@@ -61,6 +62,7 @@ func changedCounters(last, first Totals) Changes {
 		RejectedRecords: last.RejectedRecords - first.RejectedRecords, SentRecords: last.SentRecords - first.SentRecords,
 		SentBatches: last.SentBatches - first.SentBatches, RetryWrites: last.RetryWrites - first.RetryWrites,
 		ConfirmedRecords: last.ConfirmedRecords - first.ConfirmedRecords, ExhaustedBatches: last.ExhaustedBatches - first.ExhaustedBatches,
+		RejectedBatches:      last.RejectedBatches - first.RejectedBatches,
 		AbandonedBatches:     last.AbandonedBatches - first.AbandonedBatches,
 		DroppedQueuedRecords: last.DroppedQueuedRecords - first.DroppedQueuedRecords,
 	}

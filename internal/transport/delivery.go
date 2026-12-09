@@ -15,7 +15,7 @@ func (s *session) command(command Command) error {
 	switch command.Op {
 	case "pub":
 		return s.publish(command, now)
-	case "ack", "nack":
+	case "ack", "nack", "reject", "permanent_reject", "permanent_nack":
 		return s.answer(command, now)
 	case "flush":
 		return s.flush(command.Stream, now)
@@ -98,13 +98,20 @@ func (s *session) applyChange(change aggregate.Mutation) error {
 
 func (s *session) answer(command Command, now time.Time) error {
 	var reply receipt.Reply
-	if command.Op == "ack" {
+	switch command.Op {
+	case "ack":
 		reply = s.ledger.Ack(command.Batch, command.Last, now)
-	} else {
-		reply = s.ledger.Nack(command.Batch, command.Last, now)
+	case "reject", "permanent_reject", "permanent_nack":
+		// The dedicated permanent-refusal commands always settle as rejected;
+		// any supplied reason token is retained as evidence on the result.
+		_, reason := command.rejectionDecision()
+		reply = s.ledger.Reject(command.Batch, command.Last, now, reason)
+	default: // "nack"
+		class, reason := command.rejectionDecision()
+		reply = s.ledger.NackClassified(command.Batch, command.Last, class, reason, now)
 	}
 	s.noteReceiptReply(command, reply)
-	if reply.Outcome == receipt.Accepted || reply.Outcome == receipt.NoRetry {
+	if reply.Outcome == receipt.Accepted || reply.Outcome == receipt.NoRetry || reply.Outcome == receipt.Rejected {
 		s.registerFinal(reply.Final)
 	}
 	if !reply.RetryAt.IsZero() {
@@ -116,6 +123,15 @@ func (s *session) answer(command Command, now time.Time) error {
 	if reply.Final != nil {
 		message.Stream = reply.Final.Stream
 		message.State = reply.Final.State
+		message.Reason = reply.Final.Reason
+		message.RejectionClass = string(reply.Final.RejectionClass)
+		if reply.Final.State == receipt.Rejected {
+			message.Permanent = true
+			message.Rejection = string(receipt.ClassPermanent)
+			if message.RejectionClass == "" {
+				message.RejectionClass = string(receipt.ClassPermanent)
+			}
+		}
 	}
 	return s.writeControl(message)
 }

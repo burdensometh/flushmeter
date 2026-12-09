@@ -63,6 +63,13 @@ func memberTarget(cmd *Command, name string) (field, any) {
 		return lastField, &cmd.Last
 	case "token":
 		return tokenField, &cmd.Token
+	case "reason", "kind", "class", "classification", "category", "type",
+		"rejection", "rejection_reason", "reject_reason":
+		return reasonField, &cmd.reasonHint
+	case "reject":
+		return rejectField, &cmd.rejectHint
+	case "permanent", "fatal", "terminal", "hard", "definitive":
+		return flagField, &cmd.flagHint
 	default:
 		return 0, nil
 	}

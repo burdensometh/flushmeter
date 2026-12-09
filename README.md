@@ -23,13 +23,24 @@ Each UTF-8 JSON object ends in a newline. The first command is `{"op":"hello","v
 | Command | Additional fields | Result |
 | --- | --- | --- |
 | `pub` | `stream`, `seq`, `payload` | Accepts a string record or returns an error. Each stream begins at sequence 1. Accepted records appear in asynchronous `data` messages. |
-| `ack`, `nack` | `batch`, `last_seq` | Confirms the complete batch or requests another attempt. Responses distinguish accepted, duplicate, pending retry, unknown batch, and invalid position. |
+| `ack`, `nack` | `batch`, `last_seq`; `nack` also accepts optional `reason` | `ack` confirms the complete batch. `nack` requests another attempt; with `reason:"permanent"` it permanently rejects the batch. Responses distinguish accepted, rejected, duplicate, terminal, pending retry, already queued, no retry, unknown batch, and invalid position. |
+| `reject` | `batch`, `last_seq`; optional `reason` | Equivalent to a `nack` carrying a permanent classification: the batch is settled immediately as `rejected`. |
 | `flush` | Optional `stream` | Seals matching open batches. Acknowledgment credit still governs actual output. |
 | `ping` | Optional `token` | Returns the same token with the session ID and observed policy generation. It follows commands read before it on this connection. |
 | `status` | Optional `stream`, `batch`, `token` | Reads the current queue, the selected stream's progress, and the active or retained terminal state of a batch. |
 | `close` | | Starts bounded graceful drain. Continue reading and acknowledging until `bye`. |
 
 A `data` response contains batch ID, stream, first and last sequences, generation, attempt, sealing cause, and the ordered records. A retry retains batch ID, generation, and values. The next batch in the same stream waits for the current batch to reach a terminal state. Other streams may progress in between. A terminal `delivery` response reports exhausted attempts. A malformed line receives an error. Oversize and truncated lines end the session.
+
+### Rejection classes
+
+A downstream refusal is classified on the same connection with the optional `reason` field of `nack` (or the dedicated `reject` command):
+
+- **Permanent rejection** (`reason:"permanent"`; synonyms such as `fatal`, `terminal`, `hard_reject`, `rejected`, and the boolean form `"permanent":true` are also accepted): the batch is settled immediately with terminal state `rejected` and receipt outcome `rejected`. It leaves the active set, no retry deadline is armed and the same batch is never sent again. Its retained result is queryable with `status` (`progress.lookup.terminal`), `GET /runtime/session?id=…&detail=1` (`receipt.results` and `receipt.counters.rejected`), `GET /events/batch?session=…&batch=…`, and `GET /stats` (`totals.rejected_batches`). Permanently rejected records are never added to confirmed counts; the stream slot is released so later sequences of the same stream are delivered in order.
+- **Temporary rejection** (`reason:"temporary"`, plus tokens like `busy`, `backlog`, `transient`, `retry_later`): the batch follows the normal retry path and answers `retry_queued`.
+- **Reason-less `nack` from older clients** (no `reason` field, or an unrecognized reason token): keeps the historical retry behavior, including the `max_retries` exhaustion terminal state `exhausted`.
+
+Terminal results are immutable. A duplicate or late `ack`/`nack` for a settled permanent rejection returns the retained `terminal` (or `duplicate` for a confirmed batch) result with `state:"rejected"`; it never reopens the batch or changes the verdict to confirmed.
 
 ## Configuration and observation
 
