@@ -25,11 +25,16 @@ Each UTF-8 JSON object ends in a newline. The first command is `{"op":"hello","v
 | `pub` | `stream`, `seq`, `payload` | Accepts a string record or returns an error. Each stream begins at sequence 1. Accepted records appear in asynchronous `data` messages. |
 | `ack`, `nack` | `batch`, `last_seq` | Confirms the complete batch or requests another attempt. Responses distinguish accepted, duplicate, pending retry, unknown batch, and invalid position. |
 | `flush` | Optional `stream` | Seals matching open batches. Acknowledgment credit still governs actual output. |
+| `pause`, `resume` | `stream` | Suspends or re-enables outbound delivery for one stream without touching the connection. A paused stream skips sending while the others keep flowing; batches already sent stay confirmable and new records keep queueing. |
 | `ping` | Optional `token` | Returns the same token with the session ID and observed policy generation. It follows commands read before it on this connection. |
 | `status` | Optional `stream`, `batch`, `token` | Reads the current queue, the selected stream's progress, and the active or retained terminal state of a batch. |
 | `close` | | Starts bounded graceful drain. Continue reading and acknowledging until `bye`. |
 
 A `data` response contains batch ID, stream, first and last sequences, generation, attempt, sealing cause, and the ordered records. A retry retains batch ID, generation, and values. The next batch in the same stream waits for the current batch to reach a terminal state. Other streams may progress in between. A terminal `delivery` response reports exhausted attempts. A malformed line receives an error. Oversize and truncated lines end the session.
+
+### Per-stream pause and resume
+
+`pause` suspends only the target stream's outbound output; the connection and every other stream keep serving normally. A batch already written before the pause remains in flight and its `ack`/`nack` is still honored. Records accepted after the pause are validated and queued within the ordinary record and byte limits, but no new batch for that stream is sent. When a retry deadline fires during the suspension, the delivery is held in the ledger instead of rewritten; on `resume` the held retries and the queued backlog leave in original stream order, each keeping its batch ID and attempt count. Repeating a pause or a resume is idempotent—paused state, held retries, and the ledger ensure no record is dropped and no batch is sent twice. The active pause set is reported by `status` (`stream_paused`) and the runtime view (`paused_streams`).
 
 ## Configuration and observation
 
@@ -45,6 +50,7 @@ A `data` response contains batch ID, stream, first and last sequences, generatio
 | `GET /sessions?active=1`, `GET /runtime/session?id=1&detail=1` | Recent sessions and active queue, pending receipts, deadlines, and socket options. |
 | `GET /runtime/limits`, `GET /runtime/process` | Runtime resource limits and process-local Linux observation. |
 | `POST /runtime/sessions/{id}/flush`, `POST /runtime/sessions/{id}/drain` | Seal queued batches or begin graceful drain through the local control listener. |
+| `POST /runtime/sessions/{id}/pause?stream=`, `POST /runtime/sessions/{id}/resume?stream=` | Suspend or re-enable one stream's outbound delivery through the local control listener, mirroring the data-plane commands. |
 | `GET /events?after=0&limit=64`, `GET /events/follow?after=0&wait_ms=1000` | Bounded lifecycle journal with a cursor and explicit gap indicator. |
 | `GET /events/batch?session=1&batch=2` | Retained send and receipt evidence for one batch. |
 | `POST /windows`, `POST /windows/{id}/end` | Start and end a counter-difference window. Pass a `name` and optional `session` to start. Read an open window with `GET /windows/{id}?preview=1`. |

@@ -2,6 +2,7 @@ package transport
 
 import (
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
@@ -39,6 +40,7 @@ type RuntimeView struct {
 	OldestReady          *aggregate.ReadyView   `json:"oldest_ready,omitempty"`
 	OldestOpen           *aggregate.OpenHead    `json:"oldest_open,omitempty"`
 	CreditBlockedStreams int                    `json:"credit_blocked_streams"`
+	PausedStreams        []string               `json:"paused_streams,omitempty"`
 }
 
 type session struct {
@@ -61,6 +63,16 @@ type session struct {
 	updates <-chan uint64
 	label   string
 	drainAt time.Time
+
+	// paused holds streams whose outbound output is suspended. heldRetries
+	// tracks in-flight batches whose retry deadline fired while paused; they
+	// are re-armed when the stream resumes. Both are touched only by the
+	// session goroutine.
+	paused      map[string]struct{}
+	heldRetries map[uint64]struct{}
+	// kick wakes the serve loop when a control action changes delivery
+	// eligibility without scheduling a new deadline.
+	kick chan struct{}
 }
 
 func newSession(server *Server, id uint64, socket *socket) *session {
@@ -70,9 +82,21 @@ func newSession(server *Server, id uint64, socket *socket) *session {
 		receiver: make(chan input, opts.Inputs), inspections: make(chan inspection),
 		operator: make(chan sessionAction),
 		closing:  make(chan struct{}), done: make(chan struct{}), readerDone: make(chan struct{}),
-		queue:     aggregate.New(opts.Aggregate),
-		deadlines: schedule.NewQueue(opts.Aggregate.Streams + opts.Receipt.InFlight),
-		ledger:    receipt.New(opts.Receipt),
+		queue:       aggregate.New(opts.Aggregate),
+		deadlines:   schedule.NewQueue(opts.Aggregate.Streams + opts.Receipt.InFlight),
+		ledger:      receipt.New(opts.Receipt),
+		paused:      make(map[string]struct{}),
+		heldRetries: make(map[uint64]struct{}),
+		kick:        make(chan struct{}, 1),
+	}
+}
+
+// notifyKick asks the serve loop to run another pump pass. It is non-blocking:
+// a pending kick already guarantees a fresh pass.
+func (s *session) notifyKick() {
+	select {
+	case s.kick <- struct{}{}:
+	default:
 	}
 }
 
@@ -210,6 +234,7 @@ func (s *session) serve() sample.CloseReason {
 		case <-wake:
 			alarm.Fired()
 		case <-again:
+		case <-s.kick:
 		case <-s.updates:
 			s.observePolicy()
 		case request := <-s.inspections:
@@ -280,8 +305,15 @@ func (s *session) inspect(request inspection) {
 			view.Socket = &state
 		}
 	}
-	view.OldestReady, view.CreditBlockedStreams = s.queue.Pressure(s.ledger.CanStart)
+	view.OldestReady, view.CreditBlockedStreams = s.queue.Pressure(s.canStart)
 	view.OldestOpen = s.queue.OldestOpen()
+	if len(s.paused) > 0 {
+		view.PausedStreams = make([]string, 0, len(s.paused))
+		for name := range s.paused {
+			view.PausedStreams = append(view.PausedStreams, name)
+		}
+		sort.Strings(view.PausedStreams)
+	}
 	if !s.drainAt.IsZero() {
 		deadline := s.drainAt
 		view.Draining = true

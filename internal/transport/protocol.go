@@ -74,6 +74,11 @@ func (cmd Command) validate() error {
 		if cmd.Stream != "" && !policy.ValidName(cmd.Stream) {
 			return invalid("stream", "invalid stream name")
 		}
+	case "pause", "resume":
+		allowed = streamField
+		if !policy.ValidName(cmd.Stream) {
+			return invalid("stream", cmd.Op+" requires a valid stream")
+		}
 	case "ping":
 		allowed = tokenField
 		if len(cmd.Token) > MaxPingBytes {

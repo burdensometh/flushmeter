@@ -19,6 +19,10 @@ func (s *session) command(command Command) error {
 		return s.answer(command, now)
 	case "flush":
 		return s.flush(command.Stream, now)
+	case "pause":
+		return s.pause(command, now)
+	case "resume":
+		return s.resume(command, now)
 	case "ping":
 		return s.writeControl(Message{
 			Type: "pong", Token: command.Token, Session: s.id, Generation: s.policy.Generation,
@@ -68,6 +72,38 @@ func (s *session) flush(stream string, now time.Time) error {
 		total += change.SealedBatches
 	}
 	return s.writeControl(Message{Type: "flushed", Stream: stream, SealedBatches: total})
+}
+
+func (s *session) pause(command Command, now time.Time) error {
+	if len(s.paused) >= s.server.options.Aggregate.Streams && !s.isPaused(command.Stream) {
+		return s.writeControl(Message{
+			Type: "error", Code: "stream_limit", Detail: "paused stream limit reached", Stream: command.Stream,
+		})
+	}
+	if s.pauseStream(command.Stream) {
+		s.server.collector.Journal.Append(sample.Event{
+			At: now, Kind: "operator_action", Session: s.id, Stream: command.Stream,
+			Reason: "pause", Generation: s.policy.Generation,
+		})
+	}
+	return s.writeControl(Message{Type: "paused", Stream: command.Stream})
+}
+
+func (s *session) resume(command Command, now time.Time) error {
+	changed, err := s.resumeStream(command.Stream, now)
+	if err != nil {
+		return err
+	}
+	if changed {
+		s.server.collector.Journal.Append(sample.Event{
+			At: now, Kind: "operator_action", Session: s.id, Stream: command.Stream,
+			Reason: "resume", Generation: s.policy.Generation,
+		})
+		// Belt-and-suspenders: the loop already re-pumps on the next select
+		// wake, this just guarantees an immediate pass for the unblocked work.
+		s.notifyKick()
+	}
+	return s.writeControl(Message{Type: "resumed", Stream: command.Stream})
 }
 
 func (s *session) startDrain(now time.Time) error {
@@ -125,6 +161,7 @@ func (s *session) registerFinal(result *receipt.Result) {
 		return
 	}
 	s.deadlines.Cancel(schedule.RetryKey(result.Batch))
+	s.releaseHeldOnFinal(result.Batch)
 	s.server.collector.Final(s.id, *result)
 }
 
@@ -140,7 +177,7 @@ func (s *session) pump() (bool, error) {
 			}
 			continue
 		}
-		frame, ok := s.queue.Take(s.ledger.CanStart)
+		frame, ok := s.queue.Take(s.canStart)
 		if !ok {
 			return false, nil
 		}
@@ -164,7 +201,14 @@ func (s *session) onDeadline(event schedule.Event, now time.Time) error {
 	if event.Key.Kind == schedule.Flush {
 		return s.applyChange(s.queue.Expire(now, event.Key.Stream))
 	}
-	attempt, final, ok := s.ledger.ReadyRetry(event.Key.Batch, now)
+	batch := event.Key.Batch
+	if s.isPaused(s.ledger.BatchStream(batch)) {
+		// The stream is suspended: keep the delivery in flight and park its
+		// retry until resume instead of writing while the peer stopped intake.
+		s.holdRetry(batch)
+		return nil
+	}
+	attempt, final, ok := s.ledger.ReadyRetry(batch, now)
 	if final != nil {
 		s.registerFinal(final)
 		return s.writeControl(Message{

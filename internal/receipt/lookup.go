@@ -25,6 +25,15 @@ func (l *Ledger) Stream(name string) *Pending {
 	return nil
 }
 
+// BatchStream names the stream that owns an in-flight batch. A finished or
+// unknown batch returns an empty name.
+func (l *Ledger) BatchStream(id uint64) string {
+	if delivery := l.active[id]; delivery != nil {
+		return delivery.Frame.Stream
+	}
+	return ""
+}
+
 func pendingReport(delivery *Delivery) *Pending {
 	frame := delivery.Frame
 	return &Pending{

@@ -12,6 +12,7 @@ type Progress struct {
 	DrainDeadline  *time.Time              `json:"drain_deadline,omitempty"`
 	Queued         aggregate.Counts        `json:"queued"`
 	ActiveBatches  int                     `json:"active_batches"`
+	StreamPaused   bool                    `json:"stream_paused,omitempty"`
 	Stream         *aggregate.StreamCounts `json:"stream,omitempty"`
 	StreamInFlight *receipt.Pending        `json:"stream_in_flight,omitempty"`
 	StreamDelivery *receipt.StreamProgress `json:"stream_delivery,omitempty"`
@@ -29,6 +30,7 @@ func (s *session) progress(command Command) error {
 		result.DrainDeadline = &deadline
 	}
 	if command.Stream != "" {
+		result.StreamPaused = s.isPaused(command.Stream)
 		if stream, known := s.queue.Progress(command.Stream); known {
 			result.Stream = &stream
 		}

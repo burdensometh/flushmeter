@@ -19,6 +19,8 @@ type ActionView struct {
 	Generation      uint64           `json:"generation"`
 	AlreadyDraining bool             `json:"already_draining,omitempty"`
 	DrainDeadline   *time.Time       `json:"drain_deadline,omitempty"`
+	StreamPaused    bool             `json:"stream_paused,omitempty"`
+	StateChanged    bool             `json:"state_changed,omitempty"`
 	SealedBatches   int              `json:"sealed_batches"`
 	SealedRecords   int              `json:"sealed_records"`
 	Queue           aggregate.Counts `json:"queue"`
@@ -54,6 +56,24 @@ func (s *session) perform(action sessionAction) {
 			changes = s.queue.FlushAll(now, aggregate.CauseManual)
 		} else {
 			changes = []aggregate.Mutation{s.queue.Flush(now, action.stream, aggregate.CauseManual)}
+		}
+	case "pause":
+		if len(s.paused) >= s.server.options.Aggregate.Streams && !s.isPaused(action.stream) {
+			action.result <- actionReply{err: ErrStreamLimit}
+			return
+		}
+		out.StateChanged = s.pauseStream(action.stream)
+		out.StreamPaused = true
+	case "resume":
+		changed, resumeErr := s.resumeStream(action.stream, now)
+		if resumeErr != nil {
+			action.result <- actionReply{err: resumeErr}
+			return
+		}
+		out.StateChanged = changed
+		out.StreamPaused = s.isPaused(action.stream)
+		if changed {
+			s.notifyKick()
 		}
 	case "drain":
 		out.AlreadyDraining = !s.drainAt.IsZero()
@@ -122,9 +142,31 @@ func (s *Server) actionHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	operation := r.PathValue("op")
 	stream := r.URL.Query().Get("stream")
-	if (operation != "flush" && operation != "drain") || (stream != "" && (operation != "flush" || !policy.ValidName(stream))) {
+	switch operation {
+	case "flush":
+		if stream != "" && !policy.ValidName(stream) {
+			policy.WriteJSON(w, http.StatusBadRequest, policy.HTTPError{
+				Code: "action", Detail: "flush target must be a valid stream name",
+			})
+			return
+		}
+	case "drain":
+		if stream != "" {
+			policy.WriteJSON(w, http.StatusBadRequest, policy.HTTPError{
+				Code: "action", Detail: "drain does not take a stream target",
+			})
+			return
+		}
+	case "pause", "resume":
+		if !policy.ValidName(stream) {
+			policy.WriteJSON(w, http.StatusBadRequest, policy.HTTPError{
+				Code: "action", Detail: operation + " requires a valid stream",
+			})
+			return
+		}
+	default:
 		policy.WriteJSON(w, http.StatusBadRequest, policy.HTTPError{
-			Code: "action", Detail: "expected flush or drain; a stream target applies to flush",
+			Code: "action", Detail: "expected flush, drain, pause or resume",
 		})
 		return
 	}
@@ -138,6 +180,8 @@ func (s *Server) actionHTTP(w http.ResponseWriter, r *http.Request) {
 		policy.WriteJSON(w, http.StatusNotFound, policy.HTTPError{Code: "session", Detail: err.Error()})
 	case errors.Is(err, ErrSessionBusy):
 		policy.WriteJSON(w, http.StatusServiceUnavailable, policy.HTTPError{Code: "busy", Detail: err.Error()})
+	case errors.Is(err, ErrStreamLimit):
+		policy.WriteJSON(w, http.StatusConflict, policy.HTTPError{Code: "stream_limit", Detail: err.Error()})
 	default:
 		policy.WriteJSON(w, http.StatusInternalServerError, policy.HTTPError{Code: "action", Detail: err.Error()})
 	}

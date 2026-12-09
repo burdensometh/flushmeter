@@ -121,6 +121,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 var (
 	ErrSessionMissing = errors.New("active session not found")
 	ErrSessionBusy    = errors.New("session is busy")
+	ErrStreamLimit    = errors.New("paused stream limit reached")
 )
 
 func (s *Server) Inspect(ctx context.Context, id uint64, detail bool) (RuntimeView, error) {
