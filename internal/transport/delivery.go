@@ -103,10 +103,6 @@ func (s *session) answer(command Command, now time.Time) error {
 	} else {
 		reply = s.ledger.Nack(command.Batch, command.Last, now)
 	}
-	s.noteReceiptReply(command, reply)
-	if reply.Outcome == receipt.Accepted || reply.Outcome == receipt.NoRetry {
-		s.registerFinal(reply.Final)
-	}
 	if !reply.RetryAt.IsZero() {
 		if err := s.deadlines.Arm(schedule.RetryKey(command.Batch), reply.RetryAt); err != nil {
 			return err
@@ -117,15 +113,31 @@ func (s *session) answer(command Command, now time.Time) error {
 		message.Stream = reply.Final.Stream
 		message.State = reply.Final.State
 	}
-	return s.writeControl(message)
+	// The control response is written before the terminal result is published
+	// so the receipt event can carry both the frame writes and this reply's
+	// own write cost. The ledger already holds the terminal state, so the
+	// result is published even when the reply write fails.
+	stats, writeErr := s.writeControlStats(message)
+	written := sample.WriteStats{}
+	if writeErr == nil {
+		// On failure the partial reply writes already belong to the
+		// control_write_failure event, so passing nothing keeps them from
+		// being counted twice.
+		written = stats
+	}
+	s.noteReceiptReply(command, reply, written)
+	if reply.Outcome == receipt.Accepted || reply.Outcome == receipt.NoRetry {
+		s.registerFinal(reply.Final, written)
+	}
+	return writeErr
 }
 
-func (s *session) registerFinal(result *receipt.Result) {
+func (s *session) registerFinal(result *receipt.Result, reply sample.WriteStats) {
 	if result == nil {
 		return
 	}
 	s.deadlines.Cancel(schedule.RetryKey(result.Batch))
-	s.server.collector.Final(s.id, *result)
+	s.server.collector.Final(s.id, *result, reply)
 }
 
 func (s *session) pump() (bool, error) {
@@ -166,10 +178,15 @@ func (s *session) onDeadline(event schedule.Event, now time.Time) error {
 	}
 	attempt, final, ok := s.ledger.ReadyRetry(event.Key.Batch, now)
 	if final != nil {
-		s.registerFinal(final)
-		return s.writeControl(Message{
+		stats, err := s.writeControlStats(Message{
 			Type: "delivery", Batch: final.Batch, Stream: final.Stream, First: final.First, Last: final.Last, State: final.State,
 		})
+		written := sample.WriteStats{}
+		if err == nil {
+			written = stats
+		}
+		s.registerFinal(final, written)
+		return err
 	}
 	if ok {
 		return s.writeAttempt(attempt)
@@ -183,29 +200,34 @@ func (s *session) writeAttempt(attempt receipt.Attempt) error {
 		lane = sample.Retry
 	}
 	id := attempt.Frame.ID
-	if err := s.write(frameMessage(attempt), lane); err != nil {
-		s.registerFinal(s.ledger.FailWrite(id, s.server.clock.Now()))
+	stats, err := s.write(frameMessage(attempt), lane)
+	if err != nil {
+		s.registerFinal(s.ledger.FailWrite(id, s.server.clock.Now(), receiptStats(stats)), sample.WriteStats{})
 		return err
 	}
 	sent := s.server.clock.Now()
-	next, err := s.ledger.WriteComplete(id, sent)
+	next, err := s.ledger.WriteComplete(id, sent, receiptStats(stats))
 	if err != nil {
 		return err
 	}
-	s.server.collector.Sent(s.id, attempt, sent)
+	s.server.collector.Sent(s.id, attempt, sent, stats)
 	return s.deadlines.Arm(schedule.RetryKey(id), next)
 }
 
-func (s *session) write(message Message, lane sample.Lane) error {
+func receiptStats(stats sample.WriteStats) receipt.WriteStats {
+	return receipt.WriteStats{Calls: stats.Calls, Bytes: stats.Bytes, Asked: stats.Asked}
+}
+
+func (s *session) write(message Message, lane sample.Lane) (sample.WriteStats, error) {
 	packet, err := encodeMessage(message)
 	if err != nil {
-		return err
+		return sample.WriteStats{}, err
 	}
-	err = s.socket.send(packet, lane)
+	stats, err := s.socket.send(packet, lane)
 	if err != nil {
-		s.noteWriteFailure(message, lane, err)
+		s.noteWriteFailure(message, lane, stats, err)
 	}
-	return err
+	return stats, err
 }
 
 func (s *session) writeNotice(code, detail string) error {
@@ -213,5 +235,12 @@ func (s *session) writeNotice(code, detail string) error {
 }
 
 func (s *session) writeControl(message Message) error {
+	_, err := s.write(message, sample.Control)
+	return err
+}
+
+// writeControlStats writes a control response and reports its socket cost,
+// allowing a receipt response to be reconciled against the batch it answers.
+func (s *session) writeControlStats(message Message) (sample.WriteStats, error) {
 	return s.write(message, sample.Control)
 }

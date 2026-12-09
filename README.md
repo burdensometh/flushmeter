@@ -46,9 +46,21 @@ A `data` response contains batch ID, stream, first and last sequences, generatio
 | `GET /runtime/limits`, `GET /runtime/process` | Runtime resource limits and process-local Linux observation. |
 | `POST /runtime/sessions/{id}/flush`, `POST /runtime/sessions/{id}/drain` | Seal queued batches or begin graceful drain through the local control listener. |
 | `GET /events?after=0&limit=64`, `GET /events/follow?after=0&wait_ms=1000` | Bounded lifecycle journal with a cursor and explicit gap indicator. |
-| `GET /events/batch?session=1&batch=2` | Retained send and receipt evidence for one batch. |
+| `GET /events/batch?session=1&batch=2` | Retained send and receipt evidence for one batch: journal events plus per-attempt write calls and bytes. |
+| `GET /events/batches?session=1&limit=32` | The most recent retained batch evidence for a session, newest first. |
 | `POST /windows`, `POST /windows/{id}/end` | Start and end a counter-difference window. Pass a `name` and optional `session` to start. Read an open window with `GET /windows/{id}?preview=1`. |
 
 `window` waits for a quiet period, limited by the age of the oldest record. `deadline` uses the first accepted record's timestamp. Size and explicit flushes can seal earlier. Online updates are observed at command boundaries and new batches pick up the latest resolved rule. A receipt uses the rule captured with its batch.
 
 Socket I/O counts each kernel call, including short writes, interrupted calls, and would-block returns. Read, control, initial data, and retry have separate counters. Process-wide Linux I/O also includes the control plane and runtime activity. Window percentiles are upper bounds from histogram differences. For precise end-to-end timing, a peer can record the time at which each full data frame is received.
+
+## Batch write evidence
+
+Two batches of similar size can cost very different socket work, and an aggregate counter cannot show which one actually reached the peer. `/events/batch` therefore attributes real write activity per session and per batch:
+
+- `attempts` lists each frame write with its attempt number, whether it completed, the kernel `calls` made, the `bytes` the kernel accepted, and the `asked` frame size. An incomplete attempt stopped partway through the frame; its `bytes` is what already reached the peer before the connection closed, so it can be below `asked`.
+- `initial_writes`, `retry_writes` and `failure_writes` split those attempts into completed initial sends, completed retries, and the failed attempt.
+- `frame_writes` sums all three, while `reply_writes` separately accounts for the control response written for this batch (`receipt` or `delivery`), so frame delivery and control replies can be reconciled independently.
+- `state` and `ended` report the terminal result, including when the batch failed midway through a write.
+
+Per-batch evidence is retained in a bounded ring of the most recent 256 batches and is folded from journal events, so memory stays bounded even across long runs. A batch has left the ring when `/events/batch` returns 404 and `/events/batches` no longer lists it.

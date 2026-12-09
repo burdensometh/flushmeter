@@ -26,6 +26,16 @@ type IOCall struct {
 	Result IOResult
 }
 
+// WriteStats describes the kernel calls made to send one complete frame. Calls
+// counts every syscall, including interrupted and would-block returns; Bytes is
+// the number of bytes the kernel accepted, which may be partial when a write
+// fails midway through a frame.
+type WriteStats struct {
+	Calls int `json:"calls"`
+	Bytes int `json:"bytes"`
+	Asked int `json:"asked,omitempty"`
+}
+
 type IOCounts struct {
 	Calls       uint64 `json:"calls"`
 	Bytes       uint64 `json:"bytes"`

@@ -10,7 +10,7 @@ import (
 )
 
 func RegisterHTTP(mux *http.ServeMux, c *Collector, now func() time.Time) {
-	c.Journal.registerHTTP(mux)
+	c.registerHTTP(mux)
 	registerProcess(mux, c.started, now)
 	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
 		if !getOnly(w, r) {

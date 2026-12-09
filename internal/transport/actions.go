@@ -73,7 +73,7 @@ func (s *session) perform(action sessionAction) {
 		out.SealedRecords += change.SealedRecords
 	}
 	out.Queue = s.queue.Counts()
-	s.server.collector.Journal.Append(sample.Event{
+	s.server.collector.Note(sample.Event{
 		At: now, Kind: "operator_action", Session: s.id, Stream: action.stream,
 		Records: out.SealedRecords, Reason: action.operation, Generation: s.policy.Generation,
 	})

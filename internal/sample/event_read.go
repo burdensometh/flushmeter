@@ -45,20 +45,6 @@ func (j *Journal) Follow(ctx context.Context, query EventsQuery) (EventPage, err
 	}
 }
 
-type BatchTimeline struct {
-	Session           uint64  `json:"session"`
-	Batch             uint64  `json:"batch"`
-	Earliest          uint64  `json:"earliest"`
-	Latest            uint64  `json:"latest"`
-	FirstSendRetained bool    `json:"first_send_retained"`
-	TerminalRetained  bool    `json:"terminal_retained"`
-	Stream            string  `json:"stream,omitempty"`
-	Generation        uint64  `json:"generation,omitempty"`
-	First             uint64  `json:"first_seq,omitempty"`
-	Last              uint64  `json:"last_seq,omitempty"`
-	Events            []Event `json:"events"`
-}
-
 func (j *Journal) BatchTimeline(session, batch uint64) (BatchTimeline, bool) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
@@ -90,9 +76,10 @@ func (j *Journal) BatchTimeline(session, batch uint64) (BatchTimeline, bool) {
 	return report, len(report.Events) > 0
 }
 
-func (j *Journal) registerHTTP(mux *http.ServeMux) {
-	mux.HandleFunc("/events/follow", j.followHTTP)
-	mux.HandleFunc("/events/batch", j.batchHTTP)
+func (c *Collector) registerHTTP(mux *http.ServeMux) {
+	mux.HandleFunc("/events/follow", c.Journal.followHTTP)
+	mux.HandleFunc("/events/batch", c.batchHTTP)
+	mux.HandleFunc("/events/batches", c.batchesHTTP)
 }
 
 func (j *Journal) followHTTP(w http.ResponseWriter, r *http.Request) {
@@ -125,7 +112,7 @@ func (j *Journal) followHTTP(w http.ResponseWriter, r *http.Request) {
 	policy.WriteJSON(w, http.StatusOK, page)
 }
 
-func (j *Journal) batchHTTP(w http.ResponseWriter, r *http.Request) {
+func (c *Collector) batchHTTP(w http.ResponseWriter, r *http.Request) {
 	if !getOnly(w, r) {
 		return
 	}
@@ -136,10 +123,34 @@ func (j *Journal) batchHTTP(w http.ResponseWriter, r *http.Request) {
 		badQuery(w, "positive session and batch IDs are required")
 		return
 	}
-	report, retained := j.BatchTimeline(session, batch)
+	report, retained := c.BatchTimeline(session, batch)
 	status := http.StatusOK
 	if !retained {
 		status = http.StatusNotFound
 	}
 	policy.WriteJSON(w, status, report)
+}
+
+type BatchListPage struct {
+	Session uint64          `json:"session,omitempty"`
+	Count   int             `json:"count"`
+	Batches []BatchEvidence `json:"batches"`
+}
+
+func (c *Collector) batchesHTTP(w http.ResponseWriter, r *http.Request) {
+	if !getOnly(w, r) {
+		return
+	}
+	values := r.URL.Query()
+	session, goodSession := parseID(values, "session")
+	limit, goodLimit := parseID(values, "limit")
+	if !goodSession || !goodLimit || limit > batchHistory {
+		badQuery(w, "session must be unsigned and limit must be at most the retained batch count")
+		return
+	}
+	if limit == 0 {
+		limit = 32
+	}
+	batches := c.recentBatches(session, int(limit))
+	policy.WriteJSON(w, http.StatusOK, BatchListPage{Session: session, Count: len(batches), Batches: batches})
 }

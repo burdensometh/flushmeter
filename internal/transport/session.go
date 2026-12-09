@@ -105,7 +105,7 @@ func (s *session) run() {
 	<-s.readerDone
 	now := s.server.clock.Now()
 	for _, result := range s.ledger.Disconnect(now) {
-		s.server.collector.Final(s.id, result)
+		s.server.collector.Final(s.id, result, sample.WriteStats{})
 	}
 	s.server.collector.Close(s.id, now, reason, s.queue.Counts().Records())
 }

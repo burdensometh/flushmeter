@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -290,4 +291,100 @@ func TestInvalidCommandResynchronizesAndRecordsRealIO(t *testing.T) {
 		t.Fatalf("I/O accounting: %+v", view)
 	}
 	p.barrier("still-online")
+}
+
+func TestBatchEvidenceSeparatesInitialRetryAndReplyWrites(t *testing.T) {
+	opts := transport.DefaultOptions()
+	opts.WriteChunk = 24
+	config := policy.DefaultConfig()
+	config.Default.BatchRecords = 1
+	config.Default.AckMS = 30
+	config.Default.MaxRetries = 1
+	r := start(t, config, opts)
+	p := r.dial(t, "metered")
+	p.pub("slow", 1, "s1")
+	initial := p.read("data")
+	// Barrier so the retry deadline is armed before the clock advances.
+	p.barrier("armed")
+	r.clock.Advance(30 * time.Millisecond)
+	retry := p.read("data")
+	if retry.Batch != initial.Batch || retry.Attempt != 2 {
+		t.Fatalf("expected the retry: %+v", retry)
+	}
+	if answer := p.answer("ack", retry); answer.Outcome != receipt.Accepted {
+		t.Fatalf("confirmation: %+v", answer)
+	}
+	evidence, ok := r.samples.BatchTimeline(p.session, initial.Batch)
+	if !ok {
+		t.Fatal("batch evidence was not retained")
+	}
+	if len(evidence.Attempts) != 2 {
+		t.Fatalf("expected initial and retry attempts: %+v", evidence.Attempts)
+	}
+	first, second := evidence.Attempts[0], evidence.Attempts[1]
+	if !first.Complete || !second.Complete || first.Attempt != 1 || second.Attempt != 2 {
+		t.Fatalf("attempts: %+v", evidence.Attempts)
+	}
+	if first.Calls < 2 || second.Calls < 2 {
+		t.Fatalf("chunked writes should cost several calls: %+v", evidence.Attempts)
+	}
+	if evidence.InitialWrites.Bytes != first.Bytes || evidence.RetryWrites.Bytes != second.Bytes {
+		t.Fatalf("per-attempt bytes: %+v", evidence)
+	}
+	if evidence.Writes.Calls != first.Calls+second.Calls || evidence.Writes.Bytes != first.Bytes+second.Bytes {
+		t.Fatalf("frame write totals: %+v", evidence)
+	}
+	if evidence.Reply == nil || evidence.Reply.Calls == 0 || evidence.Reply.Bytes == 0 {
+		t.Fatalf("receipt reply should be accounted separately: %+v", evidence)
+	}
+	if evidence.State != string(receipt.Confirmed) || evidence.Ended == nil {
+		t.Fatalf("terminal state: %+v", evidence)
+	}
+}
+
+func TestPartialWriteKeepsBytesThatReachedPeer(t *testing.T) {
+	opts := transport.DefaultOptions()
+	opts.WriteChunk = 4096
+	opts.SocketSendBuffer = 4096
+	opts.WriteTimeout = 20 * time.Millisecond
+	config := policy.DefaultConfig()
+	config.Default.BatchRecords = 1
+	config.Default.BatchBytes = policy.MaxBatchBytes
+	r := start(t, config, opts)
+	victim := r.dial(t, "victim")
+	if err := victim.conn.(*net.TCPConn).SetReadBuffer(1024); err != nil {
+		t.Fatal(err)
+	}
+	// Publish a frame far larger than the socket window, then stop reading so
+	// the server cannot finish the write before its deadline. The kernel
+	// accepts only a prefix of the frame.
+	victim.send(map[string]any{"op": "pub", "stream": "cut", "seq": 1, "payload": strings.Repeat("x", 96*1024)})
+	var timeline sample.BatchTimeline
+	var ok bool
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if timeline, ok = r.samples.BatchTimeline(victim.session, 1); ok && len(timeline.Attempts) == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !ok || len(timeline.Attempts) != 1 {
+		t.Fatalf("failed attempt was not recorded: %+v", timeline)
+	}
+	attempt := timeline.Attempts[0]
+	if attempt.Attempt != 1 || attempt.Complete || attempt.Calls == 0 {
+		t.Fatalf("expected an incomplete attempt: %+v", attempt)
+	}
+	if attempt.Bytes <= 0 || attempt.Bytes >= attempt.Asked {
+		t.Fatalf("partial write should report delivered bytes below the frame size: %+v", attempt)
+	}
+	if timeline.FailureWrites.Calls != attempt.Calls || timeline.FailureWrites.Bytes != attempt.Bytes {
+		t.Fatalf("failure totals: %+v", timeline)
+	}
+	if timeline.Writes.Bytes != attempt.Bytes {
+		t.Fatalf("frame totals: %+v", timeline)
+	}
+	if timeline.State != string(receipt.WriteFailed) {
+		t.Fatalf("unexpected terminal state: %+v", timeline)
+	}
 }

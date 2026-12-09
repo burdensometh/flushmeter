@@ -19,7 +19,25 @@ type Event struct {
 	Records    int       `json:"records,omitempty"`
 	Reason     string    `json:"reason,omitempty"`
 	HeadUS     int64     `json:"head_us,omitempty"`
-	WireBytes  int       `json:"wire_bytes,omitempty"`
+	// Calls, WireBytes and Asked describe the kernel calls for this event's
+	// write. On a sent or frame_write_failure event they cover a single
+	// attempt; on a receipt event they cover every write for the batch.
+	Calls     int `json:"write_calls,omitempty"`
+	WireBytes int `json:"wire_bytes,omitempty"`
+	Asked     int `json:"write_asked,omitempty"`
+	// The receipt event separates completed initial writes, completed retries
+	// and the attempt that failed midway through its frame.
+	InitialWriteCalls int `json:"initial_write_calls,omitempty"`
+	InitialWriteBytes int `json:"initial_write_bytes,omitempty"`
+	RetryWriteCalls   int `json:"retry_write_calls,omitempty"`
+	RetryWriteBytes   int `json:"retry_write_bytes,omitempty"`
+	FailureWriteCalls int `json:"failure_write_calls,omitempty"`
+	FailureWriteBytes int `json:"failure_write_bytes,omitempty"`
+	// ReplyWriteCalls and ReplyWriteBytes are the control response for this
+	// batch, kept separate from the frame writes above.
+	ReplyWriteCalls int `json:"reply_write_calls,omitempty"`
+	ReplyWriteBytes int `json:"reply_write_bytes,omitempty"`
+	ReplyAsked      int `json:"reply_asked,omitempty"`
 }
 
 type EventsQuery struct {

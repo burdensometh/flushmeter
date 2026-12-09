@@ -74,9 +74,14 @@ func (err *socketWriteError) Unwrap() error {
 	return err.Cause
 }
 
-func (s *socket) send(packet []byte, lane sample.Lane) error {
+// send writes one complete frame. It returns the accepted bytes and the number
+// of kernel calls even when the write fails partway through the frame, so the
+// caller can account for bytes that reached the peer before the connection was
+// lost.
+func (s *socket) send(packet []byte, lane sample.Lane) (sample.WriteStats, error) {
+	stats := sample.WriteStats{Asked: len(packet)}
 	if err := s.conn.SetWriteDeadline(time.Now().Add(s.timeout)); err != nil {
-		return &socketWriteError{Cause: err}
+		return stats, &socketWriteError{Cause: err}
 	}
 	position := 0
 	for position < len(packet) {
@@ -84,24 +89,33 @@ func (s *socket) send(packet []byte, lane sample.Lane) error {
 		if s.maxChunk > 0 && len(chunk) > s.maxChunk {
 			chunk = chunk[:s.maxChunk]
 		}
-		n, err := s.sendChunk(chunk, lane)
+		n, err := s.sendChunk(chunk, lane, &stats)
+		if n < 0 || n > len(chunk) {
+			stats.Bytes = position
+			return stats, &socketWriteError{Sent: position, Cause: io.ErrShortWrite}
+		}
+		delivered := position + n
 		if err != nil {
-			return &socketWriteError{Sent: position, Cause: err}
+			stats.Bytes = delivered
+			return stats, &socketWriteError{Sent: delivered, Cause: err}
 		}
-		if n <= 0 || n > len(chunk) {
-			return &socketWriteError{Sent: position, Cause: io.ErrShortWrite}
+		if n == 0 {
+			stats.Bytes = position
+			return stats, &socketWriteError{Sent: position, Cause: io.ErrShortWrite}
 		}
-		position += n
+		position = delivered
 	}
-	return nil
+	stats.Bytes = position
+	return stats, nil
 }
 
-func (s *socket) sendChunk(data []byte, lane sample.Lane) (int, error) {
+func (s *socket) sendChunk(data []byte, lane sample.Lane, stats *sample.WriteStats) (int, error) {
 	var n int
 	var writeErr error
 	err := s.raw.Write(func(fd uintptr) bool {
 		for {
 			n, writeErr = syscall.SendmsgN(int(fd), data, nil, nil, syscall.MSG_NOSIGNAL)
+			stats.Calls++
 			s.record(lane, len(data), n, writeErr)
 			switch {
 			case writeErr == syscall.EINTR:

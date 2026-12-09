@@ -67,6 +67,43 @@ type Delivery struct {
 	LastWrite  time.Time
 	Due        time.Time
 	Nacked     bool
+	writes     writeTotals
+}
+
+// WriteStats is the number of kernel write calls and accepted bytes for one
+// frame attempt.
+type WriteStats struct {
+	Calls int
+	Bytes int
+	Asked int
+}
+
+type writeTotals struct {
+	calls, bytes               int
+	initialCalls, initialBytes int
+	retryCalls, retryBytes     int
+	failedCalls, failedBytes   int
+	failedAsked                int
+}
+
+func (w *writeTotals) record(number int, stats WriteStats) {
+	w.calls += stats.Calls
+	w.bytes += stats.Bytes
+	if number == 1 {
+		w.initialCalls += stats.Calls
+		w.initialBytes += stats.Bytes
+	} else {
+		w.retryCalls += stats.Calls
+		w.retryBytes += stats.Bytes
+	}
+}
+
+func (w *writeTotals) recordFailure(stats WriteStats) {
+	w.calls += stats.Calls
+	w.bytes += stats.Bytes
+	w.failedCalls += stats.Calls
+	w.failedBytes += stats.Bytes
+	w.failedAsked += stats.Asked
 }
 
 func (d Delivery) nextAttempt() int {
@@ -78,16 +115,41 @@ func (d Delivery) exhausted() bool {
 }
 
 type Result struct {
-	Batch      uint64    `json:"batch"`
-	Stream     string    `json:"stream"`
-	First      uint64    `json:"first_seq"`
-	Last       uint64    `json:"last_seq"`
-	Generation uint64    `json:"generation"`
-	State      State     `json:"state"`
-	Attempts   int       `json:"attempts"`
-	Ended      time.Time `json:"ended"`
-	FirstWrite time.Time `json:"first_write"`
-	Records    int       `json:"records"`
+	Batch      uint64       `json:"batch"`
+	Stream     string       `json:"stream"`
+	First      uint64       `json:"first_seq"`
+	Last       uint64       `json:"last_seq"`
+	Generation uint64       `json:"generation"`
+	State      State        `json:"state"`
+	Attempts   int          `json:"attempts"`
+	Ended      time.Time    `json:"ended"`
+	FirstWrite time.Time    `json:"first_write"`
+	Records    int          `json:"records"`
+	Writes     WriteSummary `json:"writes"`
+}
+
+// WriteSummary accounts for every kernel write call made for a batch, split
+// by initial send, completed retries and the attempt that failed midway.
+type WriteSummary struct {
+	Calls             int `json:"calls"`
+	Bytes             int `json:"bytes"`
+	InitialWriteCalls int `json:"initial_write_calls"`
+	InitialWriteBytes int `json:"initial_write_bytes"`
+	RetryWriteCalls   int `json:"retry_write_calls"`
+	RetryWriteBytes   int `json:"retry_write_bytes"`
+	FailureWriteCalls int `json:"failure_write_calls"`
+	FailureWriteBytes int `json:"failure_write_bytes"`
+	FailureAskedBytes int `json:"failure_asked_bytes,omitempty"`
+}
+
+func (w writeTotals) summary() WriteSummary {
+	return WriteSummary{
+		Calls: w.calls, Bytes: w.bytes,
+		InitialWriteCalls: w.initialCalls, InitialWriteBytes: w.initialBytes,
+		RetryWriteCalls: w.retryCalls, RetryWriteBytes: w.retryBytes,
+		FailureWriteCalls: w.failedCalls, FailureWriteBytes: w.failedBytes,
+		FailureAskedBytes: w.failedAsked,
+	}
 }
 
 type Reply struct {
@@ -140,12 +202,13 @@ func (l *Ledger) Begin(frame aggregate.Frame) error {
 	return nil
 }
 
-func (l *Ledger) WriteComplete(id uint64, now time.Time) (time.Time, error) {
+func (l *Ledger) WriteComplete(id uint64, now time.Time, stats WriteStats) (time.Time, error) {
 	delivery := l.active[id]
 	if delivery == nil {
 		return time.Time{}, ErrTransition
 	}
 	delivery.Attempts++
+	delivery.writes.record(delivery.Attempts, stats)
 	if delivery.Attempts == 1 {
 		delivery.FirstWrite = now
 		l.counts.FirstWrites++
@@ -233,8 +296,9 @@ func (l *Ledger) checkHistory(id, last uint64) Reply {
 	return Reply{Outcome: Terminal, Final: &copyOfResult}
 }
 
-func (l *Ledger) FailWrite(id uint64, now time.Time) *Result {
+func (l *Ledger) FailWrite(id uint64, now time.Time, stats WriteStats) *Result {
 	if delivery := l.active[id]; delivery != nil {
+		delivery.writes.recordFailure(stats)
 		return l.finish(delivery, now, WriteFailed)
 	}
 	return nil
@@ -246,6 +310,7 @@ func (l *Ledger) finish(delivery *Delivery, now time.Time, state State) *Result 
 		Batch: frame.ID, Stream: frame.Stream, First: frame.First(), Last: frame.Last(),
 		Generation: frame.Selection.Generation, State: state, Attempts: delivery.Attempts, Ended: now,
 		FirstWrite: delivery.FirstWrite, Records: frame.Count(),
+		Writes: delivery.writes.summary(),
 	}
 	delete(l.active, frame.ID)
 	delete(l.streams, frame.Stream)
